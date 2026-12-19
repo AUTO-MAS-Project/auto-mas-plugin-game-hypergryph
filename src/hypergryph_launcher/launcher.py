@@ -1,0 +1,296 @@
+#   AUTO-MAS: A Multi-Script, Multi-Config Management and Automation Software
+#   Copyright © 2025-2026 AUTO-MAS Team
+#
+#   This file is part of AUTO-MAS.
+#
+#   AUTO-MAS is free software: you can redistribute it and/or modify
+#   it under the terms of the GNU Affero General Public License as
+#   published by the Free Software Foundation, either version 3 of the
+#   License, or (at your option) any later version.
+#
+#   AUTO-MAS is distributed in the hope that it will be useful,
+#   but WITHOUT ANY WARRANTY; without even the implied warranty
+#   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+#   GNU Affero General Public License for more details.
+#
+#   You should have received a copy of the GNU Affero General Public License
+#   along with AUTO-MAS. If not, see <https://www.gnu.org/licenses/>.
+
+# AUTO-MAS Team 原实现  https://github.com/AUTO-MAS-Project/auto-mas-plugin-script-maaend/blob/ac9a62ee8f6a42c8f477a7b66a855b01730e2e5d/src/auto_mas_maaend_adapter/tools/launcher_start.py
+# 移植部分依照 GNU AGPL v3，以下署名适用于这些部分。
+# MaaEnd/MaaEnd · MaaEnd contributors · v3.6.0
+# https://github.com/MaaEnd/MaaEnd/blob/ff1501dfaa2091b6b43c6a7e5e98c52a7bad836d/agent/go-service/pretask/launchgamepc/launchgamepc.go
+# https://github.com/MaaEnd/MaaEnd/blob/ff1501dfaa2091b6b43c6a7e5e98c52a7bad836d/LICENSE
+# https://github.com/MaaEnd/MaaEnd/blob/ff1501dfaa2091b6b43c6a7e5e98c52a7bad836d/assets/resource/pipeline/GameLauncher.json
+# 2026-12-19  OpenAI Codex  将上游唤醒、选择游戏、更新和启动流程移植为 Python，限定安装和会话，支持取消及只更新。
+
+"""国服启动器流程。绑定安装独立运行，不调用 MaaEnd 或控制游戏内登录。"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import subprocess
+import time
+from functools import partial
+from threading import Event
+
+import cv2
+from auto_mas_core.host import tools_error_screenshot as _tool_error_screenshot
+from auto_mas_core.host import tools_ocr as _tool_ocr
+from auto_mas_core.utils import get_logger
+from PIL import Image
+
+from .launcher_window import locate, selected_game
+
+logger = get_logger("鹰角启动器")
+
+_ACTION = (960, 520, 1280, 720)
+_INSTALL_PHASES = ("正在下载", "下载中", "暂停下载", "解压中", "安装中", "校验中")
+_PROGRESS = re.compile(r"\d+(?:\.\d+)?\s*(?:%|[KMGT]B)(?!\s*/\s*s)", re.IGNORECASE)
+
+
+class _LaunchCancelled(Exception):
+    pass
+
+
+def _pause(seconds, stop):
+    if stop.wait(seconds):
+        raise _LaunchCancelled()
+
+
+def _icon(frame, template):
+    """在上游左栏区域匹配本机图标，排除圆角和选中边框。"""
+    sidebar = frame[60:660, 20:120]
+    best = 0.83
+    box = None
+    for size in (46, 40, 44, 48, 52):
+        icon = cv2.resize(template, (size, size), interpolation=cv2.INTER_AREA)
+        result = cv2.matchTemplate(sidebar, icon[5:-5, 5:-5], cv2.TM_CCOEFF_NORMED)
+        _, score, _, (x, y) = cv2.minMaxLoc(result)
+        if score > best:
+            best = score
+            box = (x + 20, y + 60, size - 10, size - 10)
+    return box
+
+
+def _yellow(frame):
+    """只接受动作区内连通的黄色按钮底，排除零散高亮和新闻。"""
+    mask = cv2.inRange(frame[520:, 960:], (0, 240, 240), (100, 255, 255))
+    _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    for x, y, w, h, area in stats[1:]:
+        if area >= 4000:
+            return int(x) + 960, int(y) + 520, int(w), int(h)
+    return None
+
+
+def _text(items, *labels, within=None):
+    for text, box in items:
+        if text not in labels:
+            continue
+        if within is None:
+            return box
+        left, top, w, h = within
+        x, y, width, height = box
+        if left <= x + width / 2 <= left + w and top <= y + height / 2 <= top + h:
+            return box
+    return None
+
+
+def _started(items):
+    return _text(items, "游戏中", "游戏运行中", "运行中") is not None
+
+
+def _progress(items):
+    text = " ".join(label for label, _ in items)
+    phase = next((s for s in _INSTALL_PHASES if s in text), None)
+    return phase, tuple(_PROGRESS.findall(text))
+
+
+def _drive(path, update_only, start, client, stop):
+    target = None
+    frame = None
+    icon = None
+    started = time.monotonic()
+    deadline = started + 300
+    updating = awaiting_confirmation = launched = False
+    patch_target = None
+    selected = progress = None
+    last_progress = started
+    phase = "打开启动器"
+    try:
+        if not locate(path):
+            _pause(0, stop)
+            subprocess.Popen([str(path)], cwd=path.parent)
+        while time.monotonic() < deadline:
+            _pause(0, stop)
+            if client():
+                if update_only:
+                    raise RuntimeError("游戏正在运行，不能单独更新")
+                return
+            if updating and time.monotonic() - last_progress > 300:
+                raise RuntimeError("游戏更新长时间未取得进展，请检查启动器")
+            window = locate(path)
+            if not window:
+                target = frame = None
+                _pause(1, stop)
+                continue
+            if window != target:
+                if launched:
+                    _pause(1, stop)
+                    continue
+                target = window
+                frame = selected = None
+                icon = target.wake(lambda t: _pause(t, stop))
+                if not updating:
+                    phase = "确认终末地"
+                    deadline = min(deadline, time.monotonic() + 120)
+            frame = target.capture()
+            if frame.max() <= 10:
+                _pause(1, stop)
+                continue
+            if launched:
+                # 只确认精确的显卡提示。不重复启动，不接受通用的“确定”。
+                notices = _tool_ocr.ocr_image(frame, (320, 180, 960, 525))
+                ignore = _text(notices, "忽略并继续", within=(360, 405, 320, 95))
+                if ignore and any("驱动" in t and "显卡" in t for t, _ in notices):
+                    target.click(frame, ignore, stop)
+                    return
+                if _text(notices, "系统提示", "用户协议"):
+                    raise RuntimeError("启动器提示需要人工处理")
+                if _started(_tool_ocr.ocr_image(frame, _ACTION)):
+                    return
+                _pause(1, stop)
+                continue
+
+            notices = _tool_ocr.ocr_image(frame, (320, 170, 960, 530))
+            if any("用户协议" in t or "隐私政策" in t for t, _ in notices):
+                raise RuntimeError("启动器协议需要人工确认")
+            if target == patch_target:
+                # 自更新已提交，旧窗口退出前不再操作它。
+                _pause(1, stop)
+                continue
+            if _text(notices, "系统提示", "启动器版本更新", "启动器更新"):
+                update = _text(notices, "更新", within=(620, 405, 240, 80))
+                confirm = _text(notices, "确认", within=(640, 420, 220, 60))
+                if (
+                    update
+                    and patch_target is None
+                    and not updating
+                    and any("启动器" in t for t, _ in notices)
+                ):
+                    target.click(frame, update, stop)
+                    phase = "启动器自更新"
+                    deadline = time.monotonic() + 600
+                    patch_target = target
+                elif (
+                    awaiting_confirmation
+                    and confirm
+                    and any("所需空间" in t or "剩余空间" in t for t, _ in notices)
+                ):
+                    target.click(frame, confirm, stop)
+                    awaiting_confirmation = False
+                else:
+                    raise RuntimeError("需要人工处理启动器提示")
+                _pause(1, stop)
+                continue
+
+            tab = _icon(frame, icon)
+            if not tab:
+                if selected and not updating:
+                    raise RuntimeError("无法确认选中的终末地，请重新检查启动器")
+                _pause(1, stop)
+                continue
+            # 点击动画会放大图标，位置按中心判断。已选中时只复核，不再点击。
+            x, y, width, height = tab
+            center = (x + width / 2, y + height / 2)
+            if selected is None:
+                selected = center
+                selection_frames = 3
+                if not selected_game(frame, tab):
+                    target.click(frame, tab, stop)
+                _pause(0.6, stop)
+                continue
+            if any(abs(x - y) > 5 for x, y in zip(center, selected, strict=True)):
+                raise RuntimeError("启动器游戏列表已改变，请重新确认终末地")
+            if not selected_game(frame, tab):
+                # 切页动画期间只复读，不重发点击。确认后若失去选中框立即停止。
+                if selection_frames > 1:
+                    selection_frames -= 1
+                    _pause(0.6, stop)
+                    continue
+                raise RuntimeError("未能确认已选中终末地，请检查启动器")
+            selection_frames = 0
+            yellow = _yellow(frame)
+            actions = _tool_ocr.ocr_image(frame, _ACTION)
+            now = time.monotonic()
+            if yellow and (button := _text(actions, "开始游戏", within=yellow)):
+                if update_only:
+                    logger.info("游戏更新完成" if updating else "游戏已是最新版本")
+                    return
+                _pause(0, stop)
+                if client():
+                    return
+                phase = "开始游戏"
+                start(partial(target.click, frame, button, stop, tab=tab))
+                updating = False
+                launched = True
+                deadline = time.monotonic() + 300
+                phase = "等待客户端启动反馈"
+            elif (
+                yellow
+                and not updating
+                and (button := _text(actions, "更新游戏", within=yellow))
+            ):
+                phase = "更新游戏"
+                target.click(frame, button, stop, tab=tab)
+                updating = awaiting_confirmation = True
+                last_progress = now
+                deadline = now + 7200
+            else:
+                current = _progress(actions)
+                if current[0]:
+                    awaiting_confirmation = False
+                    if not updating:
+                        updating = True
+                        deadline = now + 7200
+                    if progress != current:
+                        last_progress = now
+                        progress = current
+                        phase = current[0]
+            _pause(1, stop)
+        raise TimeoutError(f"{phase}超时，请检查国服启动器")
+    except _LaunchCancelled:
+        raise
+    except Exception:
+        logger.exception(f"{phase}失败，已用时 {time.monotonic() - started:.1f} 秒")
+        if frame is not None:
+            try:
+                # 仅保存本轮目标窗口的操作区，排除桌面、个人头像和登录信息。
+                _tool_error_screenshot.save_error_screenshot(
+                    Image.fromarray(cv2.cvtColor(frame[520:, 960:], cv2.COLOR_BGR2RGB)),
+                    "hypergryph",
+                    "launcher-error",
+                )
+            except Exception:
+                logger.exception("无法保存启动器错误截图")
+        raise
+
+
+async def drive(path, update_only, start, client):
+    stop = Event()
+    job = asyncio.create_task(
+        asyncio.to_thread(_drive, path, update_only, start, client, stop)
+    )
+    try:
+        await asyncio.shield(job)
+    except asyncio.CancelledError:
+        stop.set()
+        # 驱动线程响应停止后再交回控制权，重复取消也不让线程继续点击。
+        finished = asyncio.gather(job, return_exceptions=True)
+        while not finished.done():
+            try:
+                await asyncio.shield(finished)
+            except asyncio.CancelledError:
+                continue
+        raise
