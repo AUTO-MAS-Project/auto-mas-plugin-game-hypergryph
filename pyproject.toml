@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-mas-hypergryph-launcher"
+version = "0.1.0b1"
+description = "Hypergryph CN game adapter for AUTO-MAS"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "AUTO-MAS Team" }]
+keywords = ["auto-mas-plugin", "auto-mas-id:hypergryph_launcher"]
+dependencies = [
+  "auto-mas-core==5.10.0b2.dev6",
+  "numpy",
+  "opencv-python",
+  "pillow",
+  "pywin32; sys_platform == 'win32'",
+]
+
+[project.urls]
+Homepage = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph"
+Repository = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph"
+Documentation = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph/blob/main/README.md"
+Issues = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+hypergryph_launcher = ["py.typed", "i18n/*.json"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

@@ -1,0 +1,7 @@
+{
+  "plugins.hypergryph_launcher.display_name": "Hypergryph Launcher",
+  "plugins.hypergryph_launcher.game.config.info.path.label": "Endfield client",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "Launcher",
+  "plugins.hypergryph_launcher.game.config.info.channel.label": "Channel",
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Update game only"
+}

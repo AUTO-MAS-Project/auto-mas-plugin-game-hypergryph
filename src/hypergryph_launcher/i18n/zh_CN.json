@@ -1,0 +1,7 @@
+{
+  "plugins.hypergryph_launcher.display_name": "鹰角启动器",
+  "plugins.hypergryph_launcher.game.config.info.path.label": "终末地客户端",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "鹰角启动器",
+  "plugins.hypergryph_launcher.game.config.info.channel.label": "发行渠道",
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "只更新游戏"
+}
