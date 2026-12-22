@@ -3,5 +3,10 @@
   "plugins.hypergryph_launcher.game.config.info.path.label": "Endfield-klient",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "Startprogram",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "Kanal",
-  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Uppdatera endast spelet"
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Uppdatera endast spelet",
+  "plugins.hypergryph_launcher.game.config.info.name.tip": "Spelets namn i MAS",
+  "plugins.hypergryph_launcher.game.config.info.concurrent_execution.tip": "Tillåt att uppgifter för det här spelet körs samtidigt",
+  "plugins.hypergryph_launcher.game.config.info.path.tip": "Välj spelklienten Endfield.exe",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "Välj Launcher.exe från samma installation",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "Fastlandskina (CN)"
 }
