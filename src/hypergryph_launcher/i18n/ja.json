@@ -3,5 +3,10 @@
   "plugins.hypergryph_launcher.game.config.info.path.label": "エンドフィールドのクライアント",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "ランチャー",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "配信元",
-  "plugins.hypergryph_launcher.game.config.action.update_game.label": "ゲームの更新のみ"
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "ゲームの更新のみ",
+  "plugins.hypergryph_launcher.game.config.info.name.tip": "MAS で表示するゲーム名",
+  "plugins.hypergryph_launcher.game.config.info.concurrent_execution.tip": "このゲームのタスクの同時実行を許可する",
+  "plugins.hypergryph_launcher.game.config.info.path.tip": "ゲームクライアントの Endfield.exe を選択します",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "同じインストール先にある Launcher.exe を選択します",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "中国本土版（CN）"
 }

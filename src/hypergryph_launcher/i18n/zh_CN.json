@@ -3,5 +3,10 @@
   "plugins.hypergryph_launcher.game.config.info.path.label": "终末地客户端",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "鹰角启动器",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "发行渠道",
-  "plugins.hypergryph_launcher.game.config.action.update_game.label": "只更新游戏"
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "只更新游戏",
+  "plugins.hypergryph_launcher.game.config.info.name.tip": "在 MAS 中显示的游戏名称",
+  "plugins.hypergryph_launcher.game.config.info.concurrent_execution.tip": "是否允许该游戏的任务并发执行",
+  "plugins.hypergryph_launcher.game.config.info.path.tip": "选择终末地客户端的 Endfield.exe",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "选择同一安装中的 Launcher.exe",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "中国大陆服"
 }

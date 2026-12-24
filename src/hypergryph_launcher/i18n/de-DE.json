@@ -3,5 +3,10 @@
   "plugins.hypergryph_launcher.game.config.info.path.label": "Endfield-Client",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "Launcher",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "Kanal",
-  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Nur Spiel aktualisieren"
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Nur Spiel aktualisieren",
+  "plugins.hypergryph_launcher.game.config.info.name.tip": "In MAS angezeigter Spielname",
+  "plugins.hypergryph_launcher.game.config.info.concurrent_execution.tip": "Gleichzeitige Ausführung von Aufgaben für dieses Spiel erlauben",
+  "plugins.hypergryph_launcher.game.config.info.path.tip": "Den Spielclient Endfield.exe auswählen",
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "Die Launcher.exe derselben Installation auswählen",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "Chinesischer Festlandserver (CN)"
 }
