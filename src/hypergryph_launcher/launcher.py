@@ -145,7 +145,14 @@ def _drive(path, update_only, start, client, stop):
                 if not updating:
                     phase = "确认终末地"
                     deadline = min(deadline, time.monotonic() + 120)
-            frame = target.capture()
+            try:
+                frame = target.capture()
+            except TimeoutError:
+                if not launched:
+                    raise
+                # 游戏加载时启动器可能暂时不响应；已点过开始，继续等客户端进程。
+                _pause(1, stop)
+                continue
             if frame.max() <= 10:
                 _pause(1, stop)
                 continue

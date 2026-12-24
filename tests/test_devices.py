@@ -551,3 +551,27 @@ async def test_close_waits_for_exit_without_closing_successor(
     proc.close.assert_awaited_once()
     proc.clear.assert_awaited_once()
     assert not ctrl.busy
+
+
+def test_capture_timeout_after_start_still_waits_for_client(monkeypatch, tmp_path):
+    frame = Mock()
+    frame.max.return_value = 255
+    target = Mock()
+    target.capture.side_effect = [frame, frame, TimeoutError("截图超时")]
+    monkeypatch.setattr(launcher, "locate", lambda path: target)
+    monkeypatch.setattr(launcher, "_pause", lambda seconds, stop: None)
+    monkeypatch.setattr(launcher, "_icon", lambda frame, icon: (20, 60, 30, 30))
+    monkeypatch.setattr(launcher, "selected_game", lambda frame, tab: True)
+    monkeypatch.setattr(launcher, "_yellow", lambda frame: (960, 520, 200, 80))
+    monkeypatch.setattr(
+        launcher._tool_ocr,
+        "ocr_image",
+        lambda frame, box: [("开始游戏", (1000, 540, 80, 30))],
+    )
+    start = Mock()
+    client = Mock(side_effect=[False, False, False, False, True])
+
+    launcher._drive(tmp_path / "Launcher.exe", False, start, client, Event())
+
+    start.assert_called_once()
+    assert target.capture.call_count == 3
