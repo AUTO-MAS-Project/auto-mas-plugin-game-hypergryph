@@ -252,7 +252,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                     raise RuntimeError("终末地进程已经改变")
                 if action == "close":
                     try:
-                        async with asyncio.timeout(20):
+                        async with asyncio.timeout(60):
                             await proc.close()
                             # 主窗口可能先消失。只等原进程退出，不再发送关闭消息。
                             while (current := await self._sync()) is not None:
