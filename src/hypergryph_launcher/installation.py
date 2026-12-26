@@ -106,17 +106,26 @@ def installation_paths(
         raise ValueError("请选择已安装的 Endfield.exe")
     path = path.resolve()
     roots = {p.parent for p in registered_launchers()}
+    # 默认安装在 <启动器目录>\games 下时，优先按目录归属唯一绑定对应启动器；
+    # 鹰角启动器也支持将客户端自定义安装到其他目录，此时允许关联已登记的国服启动器，
+    # 未显式指定启动器时仅在系统存在唯一已登记启动器时自动匹配。
+    owner = max(
+        (root for root in roots if path.is_relative_to(root / "games")),
+        key=lambda root: len(root.parts),
+        default=None,
+    )
     if launcher:
         launcher = launcher_entry(launcher)
-    else:
-        launcher = next((x / "Launcher.exe" for x in path.parents if x in roots), None)
-    if (
-        not launcher
-        or launcher.parent not in roots
-        or not path.is_relative_to(launcher.parent / "games")
-    ):
-        raise ValueError("无法确认该客户端与已登记的国服鹰角启动器属于同一安装")
-    return path, launcher
+        if launcher.parent not in roots or (
+            owner is not None and launcher.parent != owner
+        ):
+            raise ValueError("无法确认该客户端与已登记的国服鹰角启动器属于同一安装")
+        return path, launcher
+    if owner is not None:
+        return path, owner / "Launcher.exe"
+    if len(roots) == 1:
+        return path, next(iter(roots)) / "Launcher.exe"
+    raise ValueError("无法确认该客户端与已登记的国服鹰角启动器属于同一安装")
 
 
 def installation(path: Path | None, launcher: Path | None = None) -> tuple[Path, Path]:

@@ -51,6 +51,36 @@ def test_search_only_same_install(files):
     assert control._discover() == []
 
 
+def test_custom_client_dir_outside_launcher_games(files, monkeypatch, tmp_path):
+    entry, bundle, _ = files
+    custom = tmp_path / "custom_games" / "Endfield" / "Endfield.exe"
+    custom.parent.mkdir(parents=True)
+    custom.touch()
+
+    # 单个已登记国服启动器时，允许自定义目录自动匹配或显式指定启动器。
+    assert install.installation(custom) == (custom, entry)
+    assert install.installation(custom, bundle) == (custom, entry)
+    assert install.resolve_installation(str(custom)) == str(custom)
+    assert install.resolve_installation(str(custom.parent)) == str(custom)
+
+    # 未登记启动器仍必须被拒绝。
+    unregistered = tmp_path / "unregistered" / "Launcher.exe"
+    unregistered.parent.mkdir()
+    unregistered.touch()
+    with pytest.raises(ValueError, match="同一安装"):
+        install.installation(custom, unregistered)
+
+    # 多个已登记国服启动器时，自定义目录必须显式指定启动器，不能隐式猜测。
+    second = tmp_path / "second" / "Launcher.exe"
+    second.parent.mkdir()
+    second.touch()
+    monkeypatch.setattr(install, "registered_launchers", lambda: iter([entry, second]))
+    with pytest.raises(ValueError, match="同一安装"):
+        install.installation(custom)
+    assert install.resolve_installation(str(custom)) is None
+    assert install.installation(custom, second) == (custom, second)
+
+
 async def test_changing_one_path_checks_the_saved_pair(files):
     entry, bundle, path = files
     game = EndfieldGame.build(
