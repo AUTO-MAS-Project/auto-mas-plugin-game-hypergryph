@@ -81,6 +81,63 @@ def test_custom_client_dir_outside_launcher_games(files, monkeypatch, tmp_path):
     assert install.installation(custom, second) == (custom, second)
 
 
+@pytest.mark.parametrize("launched_other", [True, False])
+async def test_custom_client_update_refused_and_open_verifies_target(
+    files, monkeypatch, tmp_path, launched_other
+):
+    entry, _, _ = files
+    client_a = tmp_path / "custom_a" / "Endfield.exe"
+    client_b = tmp_path / "custom_b" / "Endfield.exe"
+    for exe in (client_a, client_b):
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(client_a), "launcher_path": str(entry)}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.ensure_devices()
+    uid = game.devices["client"].uid
+
+    processes = []
+    monkeypatch.setattr(
+        control,
+        "iter_scoped_process_info",
+        lambda fields, *, current_session_only: processes,
+    )
+    drive = AsyncMock()
+    monkeypatch.setattr(launcher, "drive", drive)
+
+    # 自定义目录无法从启动器确认当前目标，只更新游戏必须拒绝而不是误报成功。
+    with pytest.raises(RuntimeError, match="只更新游戏"):
+        await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
+    drive.assert_not_awaited()
+
+    launched_exe = client_b if launched_other else client_a
+
+    async def fake_drive(launcher_exe, update, start, client):
+        processes.append(
+            (
+                NS(pid=99),
+                {"name": "Endfield.exe", "exe": str(launched_exe), "create_time": 12.5},
+            )
+        )
+
+    monkeypatch.setattr(launcher, "drive", fake_drive)
+    monkeypatch.setattr(control, "wait_process_window_ready", AsyncMock())
+
+    if launched_other:
+        # 启动器实际拉起 B 而配置选 A 时，进程路径核验必须报错拦截。
+        with pytest.raises(RuntimeError, match="无法确认归属"):
+            await ctrl.open(uid, ticket=TRIGGER_TICKET)
+        assert game.devices["client"].info.status == DeviceStatus.OFFLINE
+    else:
+        # 启动器实际拉起正确 A 时，正常通过并标记在线。
+        await ctrl.open(uid, ticket=TRIGGER_TICKET)
+        assert game.devices["client"].info.status == DeviceStatus.ONLINE
+
+
 async def test_changing_one_path_checks_the_saved_pair(files):
     entry, bundle, path = files
     game = EndfieldGame.build(

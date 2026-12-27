@@ -178,6 +178,12 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             path, entry = await asyncio.to_thread(
                 installation, self.path, self.config.info.launcher_path
             )
+            if update and not path.is_relative_to(entry.parent / "games"):
+                # 当前无法可靠核验鹰角启动器关联的游戏目录，
+                # 只更新流程不启动客户端、无法通过进程路径复核，避免误报旧目录已更新。
+                raise RuntimeError(
+                    "自定义安装目录暂不支持只更新游戏，请通过鹰角启动器手动更新"
+                )
             if identity and update:
                 raise RuntimeError("请先关闭终末地，再执行更新")
             if not identity:
