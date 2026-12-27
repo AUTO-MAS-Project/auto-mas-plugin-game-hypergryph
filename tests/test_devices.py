@@ -1,18 +1,22 @@
 """无需启动真实客户端的安装、互斥、窗口与恢复回归。"""
 
 import asyncio
+from contextlib import nullcontext
 from threading import Event
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from app.config import ConfigAggregateError, ConfigCollection
 from auto_mas_core import (
     TRIGGER_TICKET,
+    Config,
     DeviceStatus,
     DeviceSubscribeError,
     config_manager,
 )
+from auto_mas_core.host.core import GameManager
 
 from hypergryph_launcher import control, display, launcher
 from hypergryph_launcher import installation as install
@@ -22,23 +26,113 @@ from hypergryph_launcher.schema import EndfieldGame
 
 @pytest.fixture
 def files(tmp_path, monkeypatch):
+    # 让会话级启动锁只覆盖本用例的实例，不与其他测试进程或真实桌面争用。
+    monkeypatch.setattr(control.tempfile, "tempdir", str(tmp_path))
     entry = tmp_path / "Launcher.exe"
     bundle = tmp_path / "1.2.3" / "Games.exe"
     path = tmp_path / "games" / "Endfield" / "Endfield.exe"
     for exe in [entry, bundle, path]:
         exe.parent.mkdir(exist_ok=True, parents=True)
         exe.touch()
-    monkeypatch.setattr(install, "registered_launchers", lambda: iter([entry, entry]))
+    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: "CN"})
     monkeypatch.setattr(install, "verify", Mock())
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     return entry, bundle, path
+
+
+@pytest.fixture
+def cn_install(files):
+    entry, _, client = files
+    return install.Installation(client, entry, "CN")
+
+
+async def test_discover_registered_channels_and_stale_uninstall(tmp_path, monkeypatch):
+    # 三服同机。B 服卸载项指向旧目录，只剩协议里的新路径有效。
+    roots = {}
+    for channel in ("CN", "Bilibili", "Global"):
+        folder = tmp_path / f"{channel} Launcher"
+        roots[channel] = folder
+        client = folder / "games" / "Endfield" / "Endfield.exe"
+        client.parent.mkdir(parents=True)
+        client.touch()
+        (folder / "Launcher.exe").touch()
+    uninstall = {
+        "33a0a6296a20400d503c59ac0fd6341e": roots["CN"],
+        "d957df99efbdf610162fd47c00ceaba7": tmp_path / "stale",
+        "d9f71f86325c5b9733268efda40413c8": roots["Global"],
+    }
+    # 卸载项仍能找到旧启动器，但游戏已随协议登记迁到新目录。
+    (tmp_path / "stale").mkdir()
+    (tmp_path / "stale" / "Launcher.exe").touch()
+
+    def open_key(root, path, _, flags):
+        key = path.rsplit("\\", 1)[-1]
+        if key not in uninstall or root != "machine" or flags != 3:
+            raise FileNotFoundError
+        return nullcontext(uninstall[key])
+
+    def protocol(root, name):
+        if name != r"hypergryphlauncher-RhAij5MdwvTWpQ8N\shell\open\command":
+            raise FileNotFoundError
+        return f'"{roots["Bilibili"] / "Launcher.exe"}" "%1"'
+
+    monkeypatch.setattr(
+        install,
+        "winreg",
+        NS(
+            HKEY_LOCAL_MACHINE="machine",
+            HKEY_CURRENT_USER="user",
+            HKEY_CLASSES_ROOT="classes",
+            KEY_READ=1,
+            KEY_WOW64_32KEY=2,
+            KEY_WOW64_64KEY=4,
+            OpenKey=open_key,
+            QueryValueEx=lambda key, _: (str(key), 1),
+            QueryValue=protocol,
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(install, "verify", Mock())
+    found = await control.search_installed()
+    assert {
+        game.info.channel: game.info.launcher_path.parent for game in found
+    } == roots
+    assert len({game.info.name for game in found}) == 3
+    bili = next(game for game in found if game.info.channel == "Bilibili")
+    # 旧版迁移接口没有渠道字段，不能把 B 服的路径交给它生成官服实例。
+    assert install.resolve_installation(str(roots["Bilibili"])) is None
+    # 导入时保留渠道，之后把同一安装改成共用窗口标题的 TapTap 也必须拒绝。
+    games = ConfigCollection.build(EndfieldGame)
+    await games.activate()
+    games.connect(check_added_game, phase="runtime", kind="add")
+    uid = games.add(
+        EndfieldGame, payload=bili.model_dump(context={"audience": "persist"})
+    )
+    await games.commit()
+    channel = next(
+        hint
+        for hint in games[uid]._get_ui_hints()["info"]
+        if hint["field"] == "channel"
+    )
+    assert channel["component"] == "select" and channel["multiple"] is False
+    assert {option["value"] for option in channel["options"]} == set(install.LAUNCHERS)
+    with pytest.raises(ConfigAggregateError, match="渠道"):
+        await games[uid].update(
+            EndfieldGame.model_validate({"info": {"channel": "TapTap"}})
+        )
+    assert games[uid].info.channel == "Bilibili"
+    uninstall["d957df99efbdf610162fd47c00ceaba7"] = roots["CN"]
+    assert {game.info.channel for game in await control.search_installed()} == {
+        "Global",
+        "Bilibili",
+    }
 
 
 def test_search_only_same_install(files):
     entry, bundle, path = files
     assert install.launcher_entry(bundle) == entry
     assert install.resolve_installation(str(bundle)) == str(path)
-    assert install.installation(path, bundle) == (path, entry)
+    assert install.installation(path, bundle) == install.Installation(path, entry, "CN")
     other = path.parent.parent / "other" / path.name
     other.parent.mkdir()
     other.touch()
@@ -79,7 +173,9 @@ async def test_add_and_replace_installation(files, monkeypatch):
     client.parent.mkdir(parents=True)
     client.touch()
     other.touch()
-    monkeypatch.setattr(install, "registered_launchers", lambda: iter([entry, other]))
+    monkeypatch.setattr(
+        install, "registered_launchers", lambda: {entry: "CN", other: "CN"}
+    )
     games = ConfigCollection.build(EndfieldGame)
     await games.activate()
     games.connect(check_added_game, phase="runtime", kind="add")
@@ -196,8 +292,7 @@ def _unselected(frame):
 
 
 @pytest.mark.parametrize("needs_update", [False, True])
-def test_manual_update_stops_before_start(files, monkeypatch, needs_update):
-    entry, _, _ = files
+def test_manual_update_stops_before_start(cn_install, monkeypatch, needs_update):
     icon, frame = _launcher_page()
     target = Mock()
     target.wake.return_value = icon
@@ -219,7 +314,7 @@ def test_manual_update_stops_before_start(files, monkeypatch, needs_update):
 
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", recognize)
     start = Mock()
-    launcher._drive(entry, True, start, lambda: None, Event())
+    launcher._drive(cn_install, True, start, lambda: None, Event())
     assert target.click.call_count == (3 if needs_update else 1)
     assert target.click.call_args_list[0].args[1] == launcher._icon(frame, icon)
     if needs_update:
@@ -228,8 +323,17 @@ def test_manual_update_stops_before_start(files, monkeypatch, needs_update):
     start.assert_not_called()
 
 
-def test_launch_matches_icon_and_yellow_button_before_click(files, monkeypatch):
-    entry, _, _ = files
+@pytest.mark.parametrize(
+    "channel,play,running",
+    [
+        ("CN", "开始游戏", "游戏中"),
+        ("Global", "PLAY", "Running"),
+        ("Global", "開始遊戲", "遊戲中"),
+    ],
+)
+def test_launch_matches_icon_and_yellow_button_before_click(
+    files, monkeypatch, channel, play, running
+):
     icon, frame = _launcher_page()
     target = Mock()
     target.wake.return_value = icon
@@ -246,11 +350,17 @@ def test_launch_matches_icon_and_yellow_button_before_click(files, monkeypatch):
     def ocr(im, roi):
         if roi != launcher._ACTION:
             return []
-        return [("游戏中" if target.capture.call_count == 5 else "开始游戏", button)]
+        return [(running if target.capture.call_count == 5 else play, button)]
 
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", ocr)
     start = Mock(side_effect=lambda click: click())
-    launcher._drive(entry, False, start, lambda: None, Event())
+    launcher._drive(
+        install.Installation(files[2], files[0], channel),
+        False,
+        start,
+        lambda: None,
+        Event(),
+    )
     start.assert_called_once()
     assert [call.args[1] for call in target.click.call_args_list] == [
         launcher._icon(frame, icon),
@@ -258,6 +368,255 @@ def test_launch_matches_icon_and_yellow_button_before_click(files, monkeypatch):
     ]
     assert target.click.call_args_list[0].args[0] is other
     assert target.click.call_args_list[1].args[0] is frame
+
+
+async def test_native_launch_uses_validated_channel_once(files, monkeypatch):
+    from hypergryph_launcher import launcher_window as windows
+
+    entry, _, path = files
+    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: "Bilibili"})
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(path), "channel": "Bilibili"}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.ensure_devices()
+    uid = game.devices["client"].uid
+    identity = None
+    monkeypatch.setattr(control, "identify", lambda _: identity)
+    monkeypatch.setattr(control, "wait_process_window_ready", AsyncMock())
+    monkeypatch.setattr(windows, "locate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(launcher, "drive", AsyncMock())
+
+    async def start():
+        nonlocal identity
+        identity = (42, 1.0)
+
+    launch = AsyncMock(side_effect=start)
+    unsupported = Mock(side_effect=RuntimeError("不支持渠道"))
+    with pytest.raises(RuntimeError, match="不支持渠道"):
+        await ctrl.open_with_launcher(uid, ticket=TRIGGER_TICKET, prepare=unsupported)
+    prepare = Mock(return_value=launch)
+    await ctrl.open_with_launcher(uid, ticket=TRIGGER_TICKET, prepare=prepare)
+    await ctrl.open_with_launcher(uid, ticket=TRIGGER_TICKET, prepare=prepare)
+    prepare.assert_called_once_with("Bilibili", entry)
+    launch.assert_awaited_once_with()
+    launcher.drive.assert_not_awaited()
+    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: "CN"})
+    with pytest.raises(ValueError, match="登记渠道"):
+        await ctrl.open_with_launcher(uid, ticket=TRIGGER_TICKET, prepare=prepare)
+    launch.assert_awaited_once()
+
+
+@pytest.fixture
+async def managed_clients(files, monkeypatch):
+    from hypergryph_launcher import launcher_window as windows
+
+    entry, _, client = files
+    second = entry.parent / "bili" / entry.name
+    other = second.parent / client.relative_to(entry.parent)
+    other.parent.mkdir(parents=True)
+    second.touch()
+    other.touch()
+    monkeypatch.setattr(
+        install, "registered_launchers", lambda: {entry: "CN", second: "Bilibili"}
+    )
+    monkeypatch.setattr(windows, "locate", lambda *args, **kwargs: None)
+    state = NS(identity=None, settings={})
+    monkeypatch.setattr(control, "identify", lambda _: state.identity)
+    monkeypatch.setattr(control, "wait_process_window_ready", AsyncMock())
+    monkeypatch.setattr(
+        display, "_read", lambda key, name: state.settings.get((key, name))
+    )
+    monkeypatch.setattr(
+        display,
+        "_write",
+        lambda key, name, value: state.settings.__setitem__((key, name), value),
+    )
+    proc = NS(
+        search_process=AsyncMock(),
+        is_running=AsyncMock(return_value=True),
+        close=AsyncMock(side_effect=lambda: setattr(state, "identity", None)),
+        clear=AsyncMock(),
+    )
+    monkeypatch.setattr(control, "ProcessManager", lambda: proc)
+    games = ConfigCollection.build(EndfieldGame)
+    await games.activate()
+    monkeypatch.setattr(Config, "GameConfig", games)
+    handles = []
+    subscriber = uuid4()
+    try:
+        for channel, path in (("CN", client), ("Bilibili", other)):
+            uid = games.add(
+                EndfieldGame,
+                payload={
+                    "info": {
+                        "path": str(path),
+                        "channel": channel,
+                        "concurrent_execution": True,
+                    }
+                },
+            )
+            await games.commit()
+            game = games[uid]
+            ctrl = GameManager.create_control(
+                config=game, control_class=control.EndfieldControl
+            )
+            await ctrl.ensure_devices()
+            _, ticket = await GameManager.subscribe(uid, subscriber_id=subscriber)
+            handles.append(
+                await ctrl.subscribe_device(
+                    ticket,
+                    game.devices["client"].uid,
+                    "托管切换",
+                    expect={
+                        "resolution": {"mode": "Window", "width": 1280, "height": 720}
+                    },
+                )
+            )
+        yield state, *handles
+    finally:
+        state.identity = None
+        for handle in reversed(handles):
+            await GameManager.unsubscribe(handle.ticket)
+
+
+@pytest.mark.parametrize(
+    "first_exit", ["close", "offline", "cancel", "not_created", "nonzero"]
+)
+async def test_same_region_handoff_before_parent_unsubscribe(
+    managed_clients, first_exit, monkeypatch
+):
+    state, parent, other = managed_clients
+    ready = asyncio.Event()
+
+    def prepare(channel, launcher):
+        async def start():
+            if channel == "CN" and first_exit == "not_created":
+                raise FileNotFoundError("go-service")
+            if channel == "CN" and first_exit == "nonzero":
+                raise RuntimeError("预任务失败")
+            state.identity = (42, 100.0)
+            if channel == "CN" and first_exit == "cancel":
+                ready.set()
+                await asyncio.Event().wait()
+
+        return start
+
+    async def open_client(handle):
+        await handle.control.open_with_launcher(
+            handle.device_uid, ticket=handle.ticket, prepare=prepare
+        )
+
+    if first_exit == "cancel":
+        task = asyncio.create_task(open_client(parent))
+        await asyncio.wait_for(ready.wait(), timeout=3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif first_exit == "not_created":
+        with pytest.raises(FileNotFoundError):
+            await open_client(parent)
+    elif first_exit == "nonzero":
+        monkeypatch.setattr(control, "_LATE_SECONDS", 0)
+        with pytest.raises(RuntimeError, match="预任务失败"):
+            await open_client(parent)
+    else:
+        await open_client(parent)
+        if first_exit == "offline":
+            state.identity = None
+    await parent.close()
+    assert state.identity is None
+    assert all(value is None for value in state.settings.values())
+    # 托管仍持有父设备票，但另一安装应能接手同一区域的设置。
+    await open_client(other)
+    assert state.identity and 1280 in state.settings.values()
+    await other.close()
+    assert all(value is None for value in state.settings.values())
+
+
+async def test_cold_start_aborts_when_other_launcher_appears(
+    managed_clients, monkeypatch
+):
+    from hypergryph_launcher import launcher_window as windows
+
+    state, parent, other = managed_clients
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    def locate(target, *, require_unique_title):
+        assert require_unique_title
+        if started.is_set():
+            raise RuntimeError("另一套安装的同名启动器")
+
+    async def launch():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(windows, "locate", locate)
+    monkeypatch.setattr(control, "_LATE_SECONDS", 0)
+    prepare = Mock(return_value=launch)
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(
+            other.control.open_with_launcher(
+                other.device_uid, ticket=other.ticket, prepare=prepare
+            )
+        )
+        await started.wait()
+        with pytest.raises(DeviceSubscribeError):
+            await parent.control.open_with_launcher(
+                parent.device_uid, ticket=parent.ticket, prepare=prepare
+            )
+        with pytest.raises(RuntimeError, match="同名"):
+            await task
+    prepare.assert_called_once()
+    assert stopped.is_set() and state.identity is None
+    assert all(value is None for value in state.settings.values())
+
+
+@pytest.mark.parametrize("sessions", [(), (1,), (2,), (1, 2)])
+async def test_native_success_without_local_client(
+    managed_clients, monkeypatch, sessions
+):
+    """上游按进程名跨会话跳过启动时，只允许驱动本会话的已绑定安装。"""
+    state, parent, _ = managed_clients
+    monkeypatch.setattr(control, "_LATE_SECONDS", 0)
+    monkeypatch.setattr(
+        control,
+        "win32ts",
+        NS(
+            ProcessIdToSessionId=lambda pid: 1,
+            WTS_CURRENT_SERVER_HANDLE=0,
+            WTSEnumerateProcesses=lambda *args: (
+                [(session, 100 + session, "ENDFIELD.exe", None) for session in sessions]
+                + [(2, 1011, "Launcher.exe", None)]
+            ),
+        ),
+    )
+
+    async def fallback(target, update, start, client):
+        assert not update and target.channel == "CN"
+        assert target.client == parent.control.path
+        start(lambda: setattr(state, "identity", (42, 100.0)))
+
+    drive = AsyncMock(side_effect=fallback)
+    monkeypatch.setattr(launcher, "drive", drive)
+    launch = AsyncMock()
+    open_game = parent.control.open_with_launcher(
+        parent.device_uid, ticket=parent.ticket, prepare=Mock(return_value=launch)
+    )
+    if sessions == (2,):
+        await open_game
+        drive.assert_awaited_once()
+        await parent.close()
+    else:
+        with pytest.raises(RuntimeError, match="当前会话"):
+            await open_game
+        drive.assert_not_awaited()
+    launch.assert_awaited_once()
+    assert all(value is None for value in state.settings.values())
 
 
 async def test_rejected_click_and_external_exit_restore_display(files, monkeypatch):
@@ -343,7 +702,7 @@ async def test_cancel_waits_for_driver(monkeypatch):
 
 
 @pytest.mark.parametrize("issue", ["switched", "agreement", "stalled"])
-def test_refuse_unsafe_or_stalled_update(files, monkeypatch, issue):
+def test_refuse_unsafe_or_stalled_update(cn_install, monkeypatch, issue):
     icon, frame = _launcher_page()
     second = frame.copy()
     if issue == "switched":
@@ -385,12 +744,12 @@ def test_refuse_unsafe_or_stalled_update(files, monkeypatch, issue):
     start = Mock()
     reason = {"switched": "选中终末地", "agreement": "协议", "stalled": "未取得进展"}
     with pytest.raises(RuntimeError, match=reason[issue]):
-        launcher._drive(files[0], True, start, lambda: None, Event())
+        launcher._drive(cn_install, True, start, lambda: None, Event())
     target.click.assert_called_once()
     start.assert_not_called()
 
 
-def test_rebind_after_launcher_update(files, monkeypatch):
+def test_rebind_after_launcher_update(cn_install, monkeypatch):
     icon, frame = _launcher_page()
     old, new = Mock(), Mock()
     for target in (old, new):
@@ -409,7 +768,7 @@ def test_rebind_after_launcher_update(files, monkeypatch):
 
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", ocr)
     start = Mock()
-    launcher._drive(files[0], True, start, lambda: None, Event())
+    launcher._drive(cn_install, True, start, lambda: None, Event())
     old.click.assert_called_once()
     assert old.click.call_args.args[1] == patch
     new.wake.assert_called_once()
@@ -436,8 +795,7 @@ def test_capture_hung_launcher_aborts(monkeypatch):
         windows._capture(1, 27, 640, 400)
 
 
-def test_selection_waits_for_border_without_clicking_again(files, monkeypatch):
-    entry, _, _ = files
+def test_selection_waits_for_border_without_clicking_again(cn_install, monkeypatch):
     icon, frame = _launcher_page()
     tab = launcher._icon(frame, icon)
     highlighted = frame.copy()
@@ -462,13 +820,13 @@ def test_selection_waits_for_border_without_clicking_again(files, monkeypatch):
         ),
     )
     launcher._drive(
-        entry, True, lambda _: pytest.fail("不能启动"), lambda: None, Event()
+        cn_install, True, lambda _: pytest.fail("不能启动"), lambda: None, Event()
     )
     target.click.assert_called_once()
 
 
 @pytest.mark.parametrize("moved", [False, True])
-def test_already_selected_rechecks_without_click(files, monkeypatch, moved):
+def test_already_selected_rechecks_without_click(cn_install, monkeypatch, moved):
     import numpy as np
 
     icon, frame = _launcher_page()
@@ -490,9 +848,9 @@ def test_already_selected_rechecks_without_click(files, monkeypatch, moved):
     start = Mock()
     if moved:
         with pytest.raises(RuntimeError, match="列表已改变"):
-            launcher._drive(files[0], True, start, lambda: None, Event())
+            launcher._drive(cn_install, True, start, lambda: None, Event())
     else:
-        launcher._drive(files[0], True, start, lambda: None, Event())
+        launcher._drive(cn_install, True, start, lambda: None, Event())
     assert target.capture.call_count == 2
     start.assert_not_called()
     target.click.assert_not_called()
@@ -553,7 +911,7 @@ async def test_close_waits_for_exit_without_closing_successor(
     assert not ctrl.busy
 
 
-def test_capture_timeout_after_start_still_waits_for_client(monkeypatch, tmp_path):
+def test_capture_timeout_after_start_still_waits_for_client(monkeypatch, cn_install):
     frame = Mock()
     frame.max.return_value = 255
     target = Mock()
@@ -571,7 +929,103 @@ def test_capture_timeout_after_start_still_waits_for_client(monkeypatch, tmp_pat
     start = Mock()
     client = Mock(side_effect=[False, False, False, False, True])
 
-    launcher._drive(tmp_path / "Launcher.exe", False, start, client, Event())
+    launcher._drive(cn_install, False, start, client, Event())
 
     start.assert_called_once()
     assert target.capture.call_count == 3
+
+
+def test_channel_window_must_match_installation_and_title(files, monkeypatch):
+    from hypergryph_launcher import launcher_window as windows
+
+    entry, bundle, path = files
+    titles = {
+        1: "明日方舟：终末地",
+        2: "明日方舟：终末地",
+        3: "鹰角启动器",
+        4: "GRYPHLINK",
+    }
+    monkeypatch.setattr(
+        windows,
+        "win32gui",
+        NS(
+            EnumWindows=lambda visit, arg: [visit(hwnd, arg) for hwnd in titles],
+            IsWindowVisible=lambda _: True,
+            GetWindowText=titles.get,
+            GetClassName=lambda _: "Qt6QWindowIcon",
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        windows,
+        "win32process",
+        NS(GetWindowThreadProcessId=lambda hwnd: (0, hwnd)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        windows.window,
+        "process_exe",
+        lambda pid: str(
+            bundle if pid != 1 else entry.parent / "other" / "Launcher.exe"
+        ),
+    )
+    for channel, hwnd in [("Bilibili", 2), ("TapTap", 2), ("Global", 4), ("CN", 3)]:
+        assert windows.locate(install.Installation(path, entry, channel)).hwnd == hwnd
+    assert windows.locate(install.Installation(path, entry, "Epic")) is None
+    with pytest.raises(RuntimeError, match="同名"):
+        windows.check_external_launch(install.Installation(path, entry, "Bilibili"))
+
+
+@pytest.mark.parametrize("channel", ["TapTap", "Steam", "Epic"])
+def test_platform_launch_never_executes_the_launcher_directly(
+    files, monkeypatch, channel
+):
+    entry, _, path = files
+    monkeypatch.setattr(install, "registered_launchers", dict)
+    target = install.installation(path, None if channel == "Steam" else entry, channel)
+    opened = []
+    monkeypatch.setattr(launcher.os, "startfile", opened.append, raising=False)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda argv: opened.append(argv))
+    monkeypatch.setattr(launcher, "locate", lambda _: pytest.fail("客户端已出现"))
+    started = Mock(side_effect=lambda open_game: open_game())
+    launcher._drive(target, False, started, lambda: bool(opened), Event())
+    if channel == "Steam":
+        assert opened == ["steam://rungameid/4732690"]
+        started.assert_called_once()
+        with pytest.raises(RuntimeError, match="Steam"):
+            launcher._drive(target, True, started, lambda: False, Event())
+        assert len(opened) == 1
+    elif channel == "TapTap":
+        assert opened == ["taptap://taptap.com/app?app_id=232326&auto_launch=true"]
+    else:
+        assert len(opened) == 1 and opened[0][0].endswith("explorer.exe")
+        assert opened[0][1].startswith("com.epicgames.launcher://apps/14d53b5d")
+
+
+def test_display_region_isolated_between_cn_and_global(files, monkeypatch):
+    _, _, path = files
+    values = {}
+    monkeypatch.setattr(display, "_read", lambda key, name: values.get((key, name)))
+    monkeypatch.setattr(
+        display,
+        "_write",
+        lambda key, name, value: values.__setitem__((key, name), value),
+    )
+    cn = display.Display(path, "Bilibili")
+    global_game = display.Display(path, "Epic")
+    expect = {"resolution": {"mode": "Window", "width": 1280, "height": 720}}
+    try:
+        cn.apply(expect)
+        assert {key for key, _ in values} == {r"Software\Hypergryph\Endfield"}
+        assert not global_game.pending
+        global_game.apply(expect)
+        global_game.restore()
+        assert {key for (key, _), value in values.items() if value is not None} == {
+            r"Software\Hypergryph\Endfield"
+        }
+        assert cn.pending
+        cn.restore()
+        assert all(value is None for value in values.values())
+    finally:
+        cn.release()
+        global_game.release()

@@ -1,12 +1,14 @@
-"""国服终末地设备。借用客户端进程观察，关闭操作始终重新确认身份。"""
+"""终末地设备。借用客户端进程观察，关闭操作始终重新确认身份。"""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import os
+import sys
 import tempfile
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from uuid import UUID
 
@@ -19,11 +21,20 @@ from auto_mas_core import (
 )
 from auto_mas_core.host.utils_common_process_manager import wait_process_window_ready
 from auto_mas_core.host.utils_common_process_operations import iter_scoped_process_info
+from auto_mas_core.services import wait_until_settled
 from auto_mas_core.utils import ProcessInfo, ProcessManager, file_lock
 
 from .display import Display, validate
-from .installation import installation, registered_launchers, resolve_installation
+from .installation import discover_installations, installation
 from .schema import EndfieldDevice, EndfieldGame
+
+if sys.platform == "win32":
+    import win32ts
+else:
+    win32ts = None
+
+PrepareLaunch = Callable[[str, Path | None], Callable[[], Awaitable[None]]]
+_LATE_SECONDS = 30
 
 
 def identify(path):
@@ -58,6 +69,57 @@ def acquire(path):
         handle.close()
         raise DeviceSubscribeError("该安装已被其他托管或进程占用") from error
     return handle
+
+
+def _only_other_sessions_running() -> bool:
+    """只确认上游是否被别的会话误导。绝不借用或操作其他会话的进程。"""
+    if win32ts is None:
+        return False
+
+    current = win32ts.ProcessIdToSessionId(os.getpid())
+    sessions = {
+        session
+        for session, _, name, _ in win32ts.WTSEnumerateProcesses(
+            win32ts.WTS_CURRENT_SERVER_HANDLE, 1, 0
+        )
+        if (name or "").casefold() == "endfield.exe"
+    }
+    return bool(sessions) and current not in sessions
+
+
+@contextmanager
+def _startup_guard(target):
+    # 不同安装也会争用同一会话的同名窗口。只串行化启动阶段，不占用其他分身。
+    session = None
+    if win32ts is not None:
+        session = win32ts.ProcessIdToSessionId(os.getpid())
+    with ExitStack() as locks:
+        directory = Path(tempfile.gettempdir()) / "AUTO-MAS"
+        locks.enter_context(acquire(directory / f"endfield-start-{session}"))
+        if target.launcher:
+            locks.enter_context(acquire(target.launcher))
+        yield
+
+
+async def _run_external(target, launch, window):
+    from . import launcher_window
+
+    if not target.launcher:
+        await launch()
+        return
+    # 平台链接可能唤起另一套安装。在上游等待启动器窗口稳定期间就要阻止误操作。
+    task = asyncio.ensure_future(launch())
+    try:
+        while not task.done():
+            await asyncio.wait({task}, timeout=0.5)
+            window = await asyncio.to_thread(
+                launcher_window.check_external_launch, target, window
+            )
+        await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await wait_until_settled(asyncio.gather(task, return_exceptions=True))
 
 
 class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
@@ -96,8 +158,13 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
     async def _sync(self):
         await self.ensure_devices()
         path = self.path
-        if self._display is None or Path(self._display.exe) != path:
-            self._display = Display(path)
+        channel = self.config.info.channel
+        if (
+            self._display is None
+            or Path(self._display.exe) != path
+            or self._display.channel != channel
+        ):
+            self._display = Display(path, channel)
         identity = await asyncio.to_thread(identify, path)
         device = self.config.devices["client"]
         status = DeviceStatus.ONLINE if identity else DeviceStatus.OFFLINE
@@ -173,44 +240,124 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
     def _late(self):
         return asyncio.get_running_loop().time() < self._late_until
 
-    async def _launch(self, uid, ticket, *, update):
+    def _client_exited(self):
+        self._target = None
+        self._late_until = 0
+        # 父设备票覆盖整轮托管。客户端退出后即归还本次持有的区域显示设置。
+        if self._display.lock or not self._held:
+            try:
+                self._display.restore()
+            finally:
+                self._display.release()
+
+    async def _settle_external(self, ticket):
+        # 已运行的启动器可能在上游失败或被取消后才拉起游戏。持锁复核，供调用方决定关闭或保留。
+        self._late_until = asyncio.get_running_loop().time() + _LATE_SECONDS
+        while True:
+            identity = await self._sync()
+            if identity:
+                self._late_until = 0
+                if ticket is not TRIGGER_TICKET:
+                    self._target = identity
+                return
+            if not self._late():
+                self._client_exited()
+                return
+            await asyncio.sleep(0.5)
+
+    async def _drive_launcher(self, target, *, update, apply_display):
+        from . import launcher
+
+        clicked = False
+        identity = None
+
+        def start(click):
+            nonlocal clicked
+            if apply_display:
+                self._display.apply(self._expect)
+            click()
+            clicked = True
+
+        try:
+            await launcher.drive(target, update, start, lambda: identify(target.client))
+            if update:
+                return None
+            async with asyncio.timeout(300):
+                while not (identity := await self._sync()):
+                    await asyncio.sleep(0.5)
+            return identity
+        finally:
+            if clicked and not identity:
+                self._late_until = asyncio.get_running_loop().time() + _LATE_SECONDS
+
+    async def _launch_external(self, target, ticket, prepare):
+        from . import launcher_window
+
+        # 先校验上游选项和已有窗口，准备失败不改显示设置，也不进入启动等待。
+        launch = await asyncio.to_thread(prepare, target.channel, target.launcher)
+        window = await asyncio.to_thread(launcher_window.check_external_launch, target)
+        if ticket is not TRIGGER_TICKET:
+            self._display.apply(self._expect)
+        try:
+            await _run_external(target, launch, window)
+            # 原生预任务返回成功时已经等过游戏窗口，不能接管其他会话。
+            identity = await self._sync()
+            if not identity and await asyncio.to_thread(_only_other_sessions_running):
+                # 上游检查同名进程时未区分会话。仅在确认跳过启动时用本机驱动补启。
+                return await self._sync() or await self._drive_launcher(
+                    target, update=False, apply_display=False
+                )
+            if not identity:
+                raise RuntimeError("当前会话未找到所选终末地客户端")
+            return identity
+        except (FileNotFoundError, PermissionError):
+            self._client_exited()
+            raise
+        except (Exception, asyncio.CancelledError) as error:
+            try:
+                await wait_until_settled(asyncio.gather(self._settle_external(ticket)))
+            except (OSError, RuntimeError, ValueError) as cleanup_error:
+                error.add_note(f"复核终末地启动状态失败: {cleanup_error}")
+            raise
+
+    async def _launch(
+        self, uid, ticket, *, update, prepare: PrepareLaunch | None = None
+    ):
         async with self._access(uid, ticket, update=update) as identity:
-            path, entry = await asyncio.to_thread(
-                installation, self.path, self.config.info.launcher_path
+            target = await asyncio.to_thread(
+                installation,
+                self.path,
+                self.config.info.launcher_path,
+                self.config.info.channel,
             )
+            path = target.client
             if identity and update:
                 raise RuntimeError("请先关闭终末地，再执行更新")
             if not identity:
                 if self._late():
                     raise RuntimeError("上次启动尚未确认，请等待客户端出现或清理后重试")
-                if not update and self._display.pending:
-                    try:
-                        self._display.restore()
-                    finally:
-                        self._display.release()
-                from . import launcher
-
-                guard = acquire(entry)
-                clicked = False
-
-                def start(click):
-                    nonlocal clicked
-                    if ticket is not TRIGGER_TICKET:
-                        self._display.apply(self._expect)
-                    click()
-                    clicked = True
-
-                try:
-                    await launcher.drive(entry, update, start, lambda: identify(path))
-                    if update:
-                        return
-                    async with asyncio.timeout(300):
-                        while not (identity := await self._sync()):
-                            await asyncio.sleep(0.5)
-                finally:
-                    guard.close()
-                    if clicked and not identity:
-                        self._late_until = asyncio.get_running_loop().time() + 30
+                with _startup_guard(target):
+                    identity = await self._sync()
+                    if identity and update:
+                        raise RuntimeError("请先关闭终末地，再执行更新")
+                    if not identity:
+                        if not update and self._display.pending:
+                            try:
+                                self._display.restore()
+                            finally:
+                                self._display.release()
+                        if prepare is None:
+                            identity = await self._drive_launcher(
+                                target,
+                                update=update,
+                                apply_display=ticket is not TRIGGER_TICKET,
+                            )
+                            if update:
+                                return
+                        else:
+                            identity = await self._launch_external(
+                                target, ticket, prepare
+                            )
             self._late_until = 0
             if ticket is not TRIGGER_TICKET:
                 self._target = identity
@@ -223,6 +370,12 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
     async def open(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         await self._launch(device_uid, ticket, update=False)
 
+    async def open_with_launcher(
+        self, device_uid: UUID, *, ticket: LockTicket, prepare: PrepareLaunch
+    ) -> None:
+        """专项按已校验的渠道和路径准备启动操作。客户端已运行时仅接管该安装。"""
+        await self._launch(device_uid, ticket, update=False, prepare=prepare)
+
     async def update_game(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         await self._launch(device_uid, ticket, update=True)
 
@@ -232,11 +385,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 if action == "close":
                     if self._late():
                         raise RuntimeError("尚无法确认客户端已退出")
-                    if not self._held:
-                        try:
-                            self._display.restore()
-                        finally:
-                            self._display.release()
+                    self._client_exited()
                     return
                 raise RuntimeError("终末地尚未启动")
             if ticket is not TRIGGER_TICKET and self._target != identity:
@@ -261,12 +410,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                                 await asyncio.sleep(0.2)
                     except TimeoutError as exc:
                         raise RuntimeError("等待终末地退出超时") from exc
-                    self._target = None
-                    if not self._held:
-                        try:
-                            self._display.restore()
-                        finally:
-                            self._display.release()
+                    self._client_exited()
                 elif action == "maximize":
                     import win32con
                     import win32gui
@@ -303,20 +447,18 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
 def _discover():
     result = []
-    for entry in set(registered_launchers()):
-        raw = resolve_installation(str(entry))
-        if raw:
-            try:
-                path, launcher_path = installation(Path(raw), entry)
-            except (OSError, ValueError):
-                continue
-            result.append(
-                EndfieldGame(
-                    info=EndfieldGame.Info(
-                        name="明日方舟：终末地", path=path, launcher_path=launcher_path
-                    )
+    for target in discover_installations():
+        label = {"CN": "官服", "Bilibili": "B服", "Global": "国际服"}[target.channel]
+        result.append(
+            EndfieldGame(
+                info=EndfieldGame.Info(
+                    name=f"明日方舟：终末地（{label}）",
+                    path=target.client,
+                    launcher_path=target.launcher,
+                    channel=target.channel,
                 )
             )
+        )
     return result
 
 

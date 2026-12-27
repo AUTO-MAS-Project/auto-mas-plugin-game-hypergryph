@@ -17,11 +17,12 @@ from auto_mas_core import (
     collection,
     trigger_field,
     ui,
+    ui_visibility,
     virtual_field,
 )
 from pydantic import Field, StrictStr, field_validator
 
-from .installation import installation, launcher_entry
+from .installation import Channel, installation, launcher_entry
 
 
 class EndfieldDevice(GameDeviceEntry):
@@ -44,13 +45,15 @@ class EndfieldDevice(GameDeviceEntry):
 class EndfieldGame(GameEntry):
     class Info(GameEntry.Info):
         type: Annotated[Literal["client"], ui(visibility=UiVisibility.HIDE)] = "client"
+        channel: Annotated[Channel, ui(span=24)] = Field(
+            default="CN", description="终末地发行渠道"
+        )
         path: Annotated[ExecutablePath, ui(span=24)] = Field(
             default=None, description="终末地客户端"
         )
         launcher_path: Annotated[ExecutablePath, ui(span=24)] = Field(
             default=None, description="鹰角启动器"
         )
-        channel: Annotated[Literal["CN"], ui(visibility=UiVisibility.DISABLE)] = "CN"
 
         @field_validator("launcher_path", mode="before")
         @classmethod
@@ -73,8 +76,14 @@ class EndfieldGame(GameEntry):
     async def check_installation(self) -> None:
         if self.info.path or self.info.launcher_path:
             await asyncio.to_thread(
-                installation, self.info.path, self.info.launcher_path
+                installation, self.info.path, self.info.launcher_path, self.info.channel
             )
+
+    @ui_visibility("action.update_game")
+    def _update_visibility(self) -> UiVisibility:
+        return (
+            UiVisibility.HIDE if self.info.channel == "Steam" else self._vis_actions()
+        )
 
     @trigger_field("action.update_game")
     async def update_game(self) -> None:
@@ -85,7 +94,10 @@ class EndfieldGame(GameEntry):
 
 @EndfieldGame.connect(phase="runtime", group="info")
 async def check_path_change(sender, event):
-    if event.field in ("path", "launcher_path") and event.value != event.old_value:
+    if (
+        event.field in ("path", "launcher_path", "channel")
+        and event.value != event.old_value
+    ):
         await sender.check_installation()
 
 

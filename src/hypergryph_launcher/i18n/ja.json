@@ -7,6 +7,11 @@
   "plugins.hypergryph_launcher.game.config.info.name.tip": "MAS で表示するゲーム名",
   "plugins.hypergryph_launcher.game.config.info.concurrent_execution.tip": "このゲームのタスクの同時実行を許可する",
   "plugins.hypergryph_launcher.game.config.info.path.tip": "ゲームクライアントの Endfield.exe を選択します",
-  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "同じインストール先にある Launcher.exe を選択します",
-  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "中国本土版（CN）"
+  "plugins.hypergryph_launcher.game.config.info.launcher_path.tip": "同じインストール先の Launcher.exe を選択します。Steam 版は空欄にしてください。",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.CN": "中国本土版（公式）",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.Global": "グローバル版（GRYPHLINK）",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.Bilibili": "Bilibili 版",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.TapTap": "TapTap",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.Steam": "Steam",
+  "plugins.hypergryph_launcher.game.config.info.channel.options.Epic": "Epic Games"
 }

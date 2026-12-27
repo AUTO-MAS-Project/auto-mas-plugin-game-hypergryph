@@ -41,7 +41,7 @@ from auto_mas_core.host import utils_common_game_window as window
 from PIL import Image
 
 from ._window_capture import physical_pixels
-from .installation import verify
+from .installation import Installation, verify
 
 if sys.platform == "win32":
     import win32con
@@ -67,26 +67,45 @@ def _executable(pid, entry):
     return None
 
 
-def locate(entry):
-    """仅接受同一安装下、当前桌面的唯一国服主窗口。"""
+def locate(target: Installation, *, require_unique_title: bool = False):
+    """标题按 MaaEnd 区分渠道。B 服和 TapTap 同名，还必须核实当前安装。"""
+    entry = target.launcher
+    if entry is None:
+        return None
     matches = []
+    foreign = False
 
     def collect(hwnd, _):
+        nonlocal foreign
         if (
             win32gui.IsWindowVisible(hwnd)
-            and win32gui.GetWindowText(hwnd) == "鹰角启动器"
+            and win32gui.GetWindowText(hwnd) == target.profile.title
             and re.fullmatch(r"Qt\d+QWindowIcon", win32gui.GetClassName(hwnd))
         ):
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             exe = _executable(pid, entry)
             if exe:
-                matches.append(Target(hwnd, pid, exe, entry))
+                matches.append(Target(hwnd, pid, exe, target))
+            elif require_unique_title:
+                foreign = True
         return True
 
     win32gui.EnumWindows(collect, None)
+    if foreign:
+        raise RuntimeError("另一套安装的同名启动器窗口已打开，请先关闭它")
     if len(matches) > 1:
         raise RuntimeError("当前安装存在多个鹰角启动器窗口，请先确认目标")
     return matches[0] if matches else None
+
+
+def check_external_launch(
+    target: Installation, previous: Target | None = None
+) -> Target | None:
+    """上游只按标题操作。交接前和唤起后核对归属，窗口变更时重新验签。"""
+    existing = locate(target, require_unique_title=True)
+    if existing and existing != previous:
+        verify(existing.exe, target.channel)
+    return existing
 
 
 def selected_game(frame, tab):
@@ -141,10 +160,10 @@ class Target:
     hwnd: int
     pid: int
     exe: Path
-    entry: Path
+    installation: Installation
 
     def wake(self, pause):
-        verify(self.exe)
+        verify(self.exe, self.installation.channel)
         window.activate_window(self.hwnd, label="鹰角启动器", pause=pause)
         pause(5)  # 上游在首次绑定和自更新重绑后等待 Qt 完成首帧绘制。
         # 与当前窗口所属的启动器版本绑定，自更新后重新取图标。
@@ -162,7 +181,7 @@ class Target:
     @physical_pixels()
     def click(self, frame, box, stop, *, tab=None):
         """再次确认窗口和命中区域后定向发送，绝不操作桌面鼠标。"""
-        if locate(self.entry) != self or win32gui.IsIconic(self.hwnd):
+        if locate(self.installation) != self or win32gui.IsIconic(self.hwnd):
             raise RuntimeError("鹰角启动器窗口已改变")
         x, y, w, h = box
         current = self.capture()
@@ -182,7 +201,11 @@ class Target:
         point = round((x + w / 2) * width / SIZE[0]) | (
             round((y + h / 2) * height / SIZE[1]) << 16
         )
-        if stop.is_set() or locate(self.entry) != self or win32gui.IsIconic(self.hwnd):
+        if (
+            stop.is_set()
+            or locate(self.installation) != self
+            or win32gui.IsIconic(self.hwnd)
+        ):
             raise RuntimeError("操作已停止或启动器已更换窗口")
         win32gui.SendMessageTimeout(
             self.hwnd,

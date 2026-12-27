@@ -23,7 +23,12 @@
 # 2026-12-19  OpenAI Codex  将窗口模式和按程序 HDR 转换为 Python，增加逐项备份和恢复
 
 
-"""仅操作明确请求的 CN 显示项。记录在同一 Windows 用户下跨重启保留。"""
+# MaaEnd/MaaEnd · MaaEnd contributors · v3.8.0-beta.2（GNU AGPL v3）
+# https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/LICENSE
+# https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/agent/go-service/pkg/gamesetting/regedit_windows.go
+# 2026-12-28  OpenAI Codex  按上游区服选择显示设置路径。
+
+"""仅操作明确请求的显示项。记录在同一 Windows 用户下跨重启保留。"""
 
 import json
 import os
@@ -32,10 +37,13 @@ from pathlib import Path
 
 from auto_mas_core.utils import file_lock
 
+from .installation import LAUNCHERS, Channel
+
 if sys.platform == "win32":
     import winreg
 
 GAME = r"Software\Hypergryph\Endfield"
+GLOBAL_GAME = r"Software\Gryphline\Endfield"
 GPU = r"Software\Microsoft\DirectX\UserGpuPreferences"
 FIELDS = {
     "video_resolution_width_h583690364": "width",
@@ -74,7 +82,7 @@ def _read(key, name):
             value, kind = winreg.QueryValueEx(k, name)
     except FileNotFoundError:
         return None
-    if kind != (winreg.REG_DWORD if key == GAME else winreg.REG_SZ):
+    if kind != (winreg.REG_SZ if key == GPU else winreg.REG_DWORD):
         raise ValueError("显示设置类型不匹配，未覆盖原值")
     return value
 
@@ -87,7 +95,7 @@ def _write(key, name, value):
             winreg.DeleteValue(k, name)
         else:
             winreg.SetValueEx(
-                k, name, 0, winreg.REG_DWORD if key == GAME else winreg.REG_SZ, value
+                k, name, 0, winreg.REG_SZ if key == GPU else winreg.REG_DWORD, value
             )
 
 
@@ -102,13 +110,17 @@ def _hdr(old, mode):
 
 
 class Display:
-    def __init__(self, path):
+    def __init__(self, path, channel: Channel = "CN"):
+        self.channel = channel
+        self.game = (
+            GLOBAL_GAME if LAUNCHERS[channel].setting_region == "Global" else GAME
+        )
         self.exe = str(path.resolve())
         self.record = (
             Path(os.environ["LOCALAPPDATA"])
             / "AUTO-MAS"
             / "hypergryph_launcher"
-            / "display.json"
+            / ("display-global.json" if self.game == GLOBAL_GAME else "display.json")
         )
         self.lock = None
 
@@ -147,7 +159,7 @@ class Display:
                 value = (
                     source if isinstance(source, int) else expect["resolution"][source]
                 )
-                changes.append((GAME, name, _read(GAME, name), value))
+                changes.append((self.game, name, _read(self.game, name), value))
         if "auto_hdr" in expect:
             old = _read(GPU, self.exe)
             changes.append((GPU, self.exe, old, _hdr(old, expect["auto_hdr"])))
@@ -177,7 +189,9 @@ class Display:
             raise RuntimeError("另一套终末地安装仍有显示设置待恢复")
         conflict = False
         for key, name, old, new in reversed(backup["changes"]):
-            if not (key == GAME and name in FIELDS or key == GPU and name == self.exe):
+            if not (
+                key == self.game and name in FIELDS or key == GPU and name == self.exe
+            ):
                 raise ValueError("显示设置备份与安装不匹配")
             current = _read(key, name)
             if current == old:
