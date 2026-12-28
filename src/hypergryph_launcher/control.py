@@ -213,7 +213,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             config_manager.runtime_committed(self.config)
             try:
                 with _startup_guard(target):
-                    result = await launcher.drive(
+                    result, window = await launcher.drive(
                         target,
                         True,
                         None,
@@ -224,6 +224,8 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                         raise RuntimeError("更新期间游戏已启动")
                     if result not in ("ready", "updated"):
                         raise RuntimeError("无法确认游戏更新完成")
+                    if ticket is TRIGGER_TICKET:
+                        window.request_close()
                 update.update(state="succeeded", result=result)
                 return result
             except asyncio.CancelledError:

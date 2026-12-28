@@ -146,7 +146,12 @@ def _progress(items):
         ),
         None,
     )
-    return phase, tuple(_PROGRESS.findall(text))
+    # OCR 可能把下载文字的一部分并入百分比。无效数值不参与进度判断或展示。
+    return phase, tuple(
+        value
+        for value in _PROGRESS.findall(text)
+        if not value.endswith("%") or float(value[:-1]) <= 100
+    )
 
 
 def _open_platform(install: Installation):
@@ -377,7 +382,8 @@ def _drive(
                     if client():
                         raise RuntimeError("更新期间游戏已启动")
                     logger.info("游戏更新完成" if updating else "游戏已是最新版本")
-                    return "updated" if updating else "ready"
+                    # 仅交回本次确认就绪的窗口。控制器完成最终复核后决定是否关闭。
+                    return ("updated" if updating else "ready"), target
                 _pause(0, stop)
                 if client():
                     return

@@ -36,11 +36,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 from auto_mas_core.host import utils_common_game_window as window
+from auto_mas_core.utils import get_logger
 from PIL import Image
 
 from .installation import Installation, verify
 
 if sys.platform == "win32":
+    import win32con
     import win32gui
     import win32process
 
@@ -122,6 +124,17 @@ class Target:
             raise RuntimeError("当前鹰角启动器缺少对应图标，无法安全选择游戏")
         with Image.open(path) as image:
             return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+    def request_close(self):
+        """手动检查结束后只关最后确认的窗口，退出或驻留托盘交给启动器。"""
+        try:
+            if locate(self.installation) == self:
+                win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
+        except (OSError, RuntimeError, win32gui.error):
+            # 关闭是尽力而为的收尾，不影响已确认的游戏更新结果。
+            get_logger("鹰角启动器").warning(
+                "未能请求关闭鹰角启动器窗口", exc_info=True
+            )
 
     def _capture(self):
         # 静态窗口重绘后，复用的 MFW FramePool 可能一直返回上一次缓存。

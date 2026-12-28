@@ -300,11 +300,15 @@ def test_manual_update_stops_before_start(cn_install, monkeypatch, needs_update)
     monkeypatch.setattr(launcher, "locate", lambda p: target)
     monkeypatch.setattr(launcher, "_pause", lambda *args: None)
     labels = iter(
-        (["更新游戏", "正在下载", "解压中", "安装中", "校验中"] if needs_update else [])
+        (
+            ["更新游戏", "正在下载 45%", "解压中", "安装中", "校验中"]
+            if needs_update
+            else []
+        )
         + ["开始游戏"]
     )
     if needs_update == "en":
-        labels = iter(["UpdateGame", "Downloading", "Verifying", "Play"])
+        labels = iter(["UpdateGame", "Downloading 45%", "Verifying", "Play"])
     button = (1040, 609, 70, 18)
 
     confirm = (650, 430, 70, 20)
@@ -323,16 +327,19 @@ def test_manual_update_stops_before_start(cn_install, monkeypatch, needs_update)
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", recognize)
     start = Mock()
     stages = []
-    launcher._drive(
+    result, window = launcher._drive(
         cn_install,
         True,
         start,
         lambda: None,
         Event(),
-        report=lambda **values: stages.append(values["phase"]),
+        report=lambda **values: stages.append(values),
     )
+    assert result == ("updated" if needs_update else "ready")
+    assert window is target
     if needs_update:
-        assert stages[-1] == "verifying" and "downloading" in stages
+        assert stages[-1]["phase"] == "verifying"
+        assert {"phase": "downloading", "percent": "45%"} in stages
     assert target.click.call_count == (3 if needs_update else 1)
     assert target.click.call_args_list[0].args[1] == launcher._icon(frame, icon)
     if needs_update:
@@ -529,7 +536,8 @@ async def test_platform_and_play_only_prepare_display_once(
 async def test_device_update_requires_own_subscription(managed_clients, monkeypatch):
     state, parent, other = managed_clients
     update = parent.control.update_game
-    drive = AsyncMock(return_value="updated")
+    window = Mock()
+    drive = AsyncMock(return_value=("updated", window))
     monkeypatch.setattr(launcher, "drive", drive)
     with pytest.raises(DeviceSubscribeError):
         await update(parent.device_uid, ticket=other.ticket)
@@ -540,6 +548,7 @@ async def test_device_update_requires_own_subscription(managed_clients, monkeypa
     drive.assert_not_awaited()
     state.identity = None
     assert await update(parent.device_uid, ticket=parent.ticket) == "updated"
+    window.request_close.assert_not_called()
     assert drive.await_args.args[:3] == (
         install.Installation(
             parent.control.config.info.path,
@@ -602,7 +611,8 @@ async def test_update_only_rejects_running_and_locked_install(files, monkeypatch
     await ctrl.ensure_devices()
     uid = game.devices["client"].uid
     monkeypatch.setattr(control, "identify", lambda _: (42, 1))
-    drive = AsyncMock(return_value="ready")
+    window = Mock()
+    drive = AsyncMock(return_value=("ready", window))
     monkeypatch.setattr(launcher, "drive", drive)
     await ctrl.refresh()
     assert game.devices["client"].info.status == DeviceStatus.ONLINE
@@ -613,7 +623,30 @@ async def test_update_only_rejects_running_and_locked_install(files, monkeypatch
         await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
     drive.assert_not_awaited()
     await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
+    window.request_close.assert_called_once_with()
     assert drive.await_args.args[1] is True and game.devices["client"].uid == uid
+
+
+@pytest.mark.parametrize(
+    "failure", [(42, 1), asyncio.CancelledError(), OSError("进程查询失败")]
+)
+async def test_no_close_when_final_client_check_fails(files, monkeypatch, failure):
+    entry, _, path = files
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(path), "launcher_path": str(entry)}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.ensure_devices()
+    window = Mock()
+    monkeypatch.setattr(launcher, "drive", AsyncMock(return_value=("updated", window)))
+    monkeypatch.setattr(
+        ctrl._clients["client"], "_sync", AsyncMock(side_effect=[None, failure])
+    )
+    error = type(failure) if isinstance(failure, BaseException) else RuntimeError
+    with pytest.raises(error):
+        await ctrl.update_game(game.devices["client"].uid, ticket=TRIGGER_TICKET)
+    window.request_close.assert_not_called()
 
 
 async def test_update_recovers_launcher_and_keeps_result_for_legacy_install(
@@ -626,7 +659,7 @@ async def test_update_recovers_launcher_and_keeps_result_for_legacy_install(
     await ctrl.ensure_devices()
     assert game.info.launcher_path is None
     monkeypatch.setattr(control, "identify", lambda _: None)
-    monkeypatch.setattr(launcher, "drive", AsyncMock(return_value="ready"))
+    monkeypatch.setattr(launcher, "drive", AsyncMock(return_value=("ready", Mock())))
     await ctrl.update_game(game.devices["client"].uid, ticket=TRIGGER_TICKET)
     snapshot = ctrl.maintenance_snapshot
     assert game.info.launcher_path == entry
@@ -694,6 +727,7 @@ def test_refuse_unsafe_or_stalled_update(cn_install, monkeypatch, issue):
     reason = {"switched": "选中终末地", "agreement": "协议", "stalled": "未取得进展"}
     with pytest.raises(RuntimeError, match=reason[issue]):
         launcher._drive(cn_install, True, start, lambda: None, Event())
+    target.request_close.assert_not_called()
     target.click.assert_called_once()
     start.assert_not_called()
 
@@ -755,7 +789,8 @@ def test_rebind_after_launcher_update(cn_install, monkeypatch):
 
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", ocr)
     start = Mock()
-    launcher._drive(cn_install, True, start, lambda: None, Event())
+    result, window = launcher._drive(cn_install, True, start, lambda: None, Event())
+    assert result == "ready" and window is new
     old.capture.assert_called_once()
     old.click.assert_called_once()
     assert old.click.call_args.args[1] == patch
@@ -763,6 +798,36 @@ def test_rebind_after_launcher_update(cn_install, monkeypatch):
     new.click.assert_called_once()
     assert new.click.call_args.args[1] == launcher._icon(frame, icon)
     start.assert_not_called()
+
+
+def test_invalid_ocr_percent_only_reports_the_phase():
+    assert launcher._progress([("Downloading", None), ("145%", None)]) == (
+        "downloading",
+        (),
+    )
+    assert launcher._progress([("正在下载 100%", None)]) == ("downloading", ("100%",))
+
+
+def test_close_only_the_confirmed_launcher_window(cn_install, monkeypatch):
+    from hypergryph_launcher import launcher_window as windows
+
+    target = windows.Target(17, 42, cn_install.launcher, cn_install)
+    other = windows.Target(17, 43, cn_install.launcher, cn_install)
+    post = Mock()
+    monkeypatch.setattr(windows, "win32con", NS(WM_CLOSE=16), raising=False)
+    monkeypatch.setattr(
+        windows, "win32gui", NS(PostMessage=post, error=OSError), raising=False
+    )
+    monkeypatch.setattr(
+        windows,
+        "locate",
+        Mock(side_effect=[other, None, RuntimeError("多个窗口"), target]),
+    )
+    for _ in range(3):
+        target.request_close()
+    post.assert_not_called()
+    target.request_close()
+    post.assert_called_once_with(17, 16, 0, 0)
 
 
 def test_mfw_click_bound_to_rechecked_window(cn_install, monkeypatch):
@@ -988,7 +1053,11 @@ def test_game_update_only_reuses_open_platform_launcher(files, monkeypatch, chan
             [("开始游戏", (1040, 609, 70, 18))] if roi == launcher._ACTION else []
         ),
     )
-    assert launcher._drive(target, True, None, lambda: None, Event()) == "ready"
+    assert launcher._drive(target, True, None, lambda: None, Event()) == (
+        "ready",
+        window,
+    )
+    window.request_close.assert_not_called()
     open_game.assert_not_called()
 
 

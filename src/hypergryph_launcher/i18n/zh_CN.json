@@ -4,6 +4,8 @@
   "plugins.hypergryph_launcher.game.config.info.arknights_path.label": "明日方舟手动定位路径（选填）",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "鹰角启动器",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "发行渠道",
+  "plugins.hypergryph_launcher.game.config.action.update_game.label": "更新终末地",
+  "plugins.hypergryph_launcher.game.config.action.update_arknights.label": "更新明日方舟",
   "plugins.hypergryph_launcher.device.config.action.update_game.label": "更新游戏",
   "plugins.hypergryph_launcher.panel.maintenance.client": "终末地",
   "plugins.hypergryph_launcher.panel.maintenance.arknights": "明日方舟",

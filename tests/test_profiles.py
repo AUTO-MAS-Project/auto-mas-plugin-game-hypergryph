@@ -198,7 +198,7 @@ async def test_one_launcher_tracks_devices_independently(
     assert other != device and len(game.devices) == 2
     assert game.devices[device].info.status == control.DeviceStatus.ONLINE
     assert game.devices[other].info.status == control.DeviceStatus.OFFLINE
-    drive = AsyncMock(return_value="ready")
+    drive = AsyncMock(return_value=("ready", Mock()))
     monkeypatch.setattr(launcher, "drive", drive)
     await game.devices["arknights"].update_game()
     assert drive.await_args.args[0].client == ark and drive.await_args.args[1] is True
@@ -276,7 +276,7 @@ async def test_clear_both_paths_and_resolve_by_launcher_without_rebinding(
 
     await GameManager.update(uid, {"info": empty})
     assert game.info.path is None and game.info.arknights_path is None
-    drive = AsyncMock(return_value="ready")
+    drive = AsyncMock(return_value=("ready", Mock()))
     monkeypatch.setattr(launcher, "drive", drive)
     await game.devices["arknights"].update_game()
     assert drive.await_args.args[0].client == game.info.arknights_path == ark
@@ -488,7 +488,7 @@ async def test_missing_client_repaired_in_place_and_persisted(
         if action == "refresh":
             await ctrl.refresh()
         elif action == "update":
-            drive = AsyncMock(return_value="ready")
+            drive = AsyncMock(return_value=("ready", Mock()))
             monkeypatch.setattr(launcher, "drive", drive)
             await ctrl.update_game(device, ticket=TRIGGER_TICKET)
             assert drive.await_args.args[0].client == new

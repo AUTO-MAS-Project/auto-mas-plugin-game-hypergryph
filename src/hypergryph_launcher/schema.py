@@ -14,6 +14,7 @@ from auto_mas_core import (
     GameDeviceEntry,
     GameEntry,
     LockTicket,
+    ScriptTypeDecl,
     TagItem,
     Trigger,
     UiVisibility,
@@ -135,6 +136,38 @@ class EndfieldGame(GameEntry):
     devices: DualKeyCollection[EndfieldDevice] = collection(
         EndfieldDevice, collection_type=DualKeyCollection
     )
+
+    # 宿主 #2892 同时提供设备更新菜单和 device_prefetch。最低 SDK 包含该版后
+    # 即可删除旧宿主的游戏级入口。两个入口都只转交给对应设备，不维护第二套流程。
+    if not hasattr(ScriptTypeDecl, "device_prefetch"):
+
+        class Action(GameEntry.Action):
+            update_game: Trigger = trigger(timeout=8400, description="更新终末地")
+            update_arknights: Trigger = trigger(
+                timeout=8400, description="更新明日方舟"
+            )
+
+        action: Annotated[Action, ui(visibility=lambda entry: entry._vis_actions())] = (
+            Field(default_factory=Action)
+        )
+
+        @ui_visibility("action.update_game")
+        def _legacy_endfield(self) -> UiVisibility:
+            device = self.devices.get("client")
+            return device._update_visibility() if device else UiVisibility.HIDE
+
+        @ui_visibility("action.update_arknights")
+        def _legacy_arknights(self) -> UiVisibility:
+            device = self.devices.get("arknights")
+            return device._update_visibility() if device else UiVisibility.HIDE
+
+        @trigger_field("action.update_game")
+        async def update_game(self) -> None:
+            await self.devices["client"].update_game()
+
+        @trigger_field("action.update_arknights")
+        async def update_arknights(self) -> None:
+            await self.devices["arknights"].update_game()
 
     async def check_installation(self, changed=None) -> None:
         # 暂存值只对提交任务可见。先在本任务取值再在线程里检查安装。
