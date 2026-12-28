@@ -23,6 +23,7 @@ from auto_mas_core import (
     config_manager,
 )
 from auto_mas_core.host.config import ConfigAggregateError
+from auto_mas_core.host.core import Plugin
 from auto_mas_core.host.utils_common_process_manager import wait_process_window_ready
 from auto_mas_core.host.utils_common_process_operations import iter_scoped_process_info
 from auto_mas_core.services import wait_until_settled
@@ -32,6 +33,7 @@ from .display import Display, validate
 from .installation import (
     Catalog,
     GameUninstalled,
+    check_launcher,
     current_client,
     discover_installations,
     installation,
@@ -147,15 +149,93 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         super().__init__(config=config)
         self._operation = asyncio.Lock()
         self._clients = {key: _Client(self, key) for key in CLIENT_FIELDS}
+        self._maintenance = {}
+        self._maintenance_source = None
 
     @property
     def busy(self):
         return self._operation.locked()
 
     @property
-    def path(self):
-        """保留 MaaEnd 获取本次接管的终末地路径的入口。"""
-        return self._clients["client"].path
+    def maintenance_snapshot(self) -> dict:
+        if not self._maintenance:
+            return {}
+        info = self.config.info
+        if self._maintenance_source != (info.launcher_path, info.channel):
+            return {}
+        return {key: value.copy() for key, value in self._maintenance.items()}
+
+    def _report_progress(self, values):
+        # OCR 线程只提交识别出的阶段和数值，状态写入和 UI 通知留在宿主事件循环。
+        if "version" in values:
+            self._maintenance["update"]["launcherVersion"] = values.pop("version")
+        self._maintenance["progress"] = values
+        config_manager.runtime_committed(self.config)
+
+    async def maintenance(self, action: str) -> dict:
+        """检查和更新当前启动器，或只更新指定游戏。所有动作共用设备的操作锁。"""
+        if action == "status":
+            return self.maintenance_snapshot
+        index = {"update_game": "client", "update_arknights": "arknights"}.get(action)
+        if not index and action not in ("check_update", "update"):
+            raise ValueError("未知鹰角启动器维护操作")
+        if self.busy:
+            raise RuntimeError("鹰角启动器正在使用，请稍后重试")
+        info = self.config.info
+        if info.channel == "Steam":
+            raise ValueError("Steam 版请通过 Steam 更新游戏")
+        if index and index not in self.config.devices:
+            raise ValueError(f"{CLIENT_TITLES[index]}尚未安装")
+        self._maintenance_source = (info.launcher_path, info.channel)
+        update = {"action": action, "state": "running", "updateAvailable": None}
+        self._maintenance = {"update": update, "progress": {"phase": "starting"}}
+        try:
+            if index:
+                uid = self.config.devices[index].uid
+                result = await self._clients[index]._launch(
+                    uid, TRIGGER_TICKET, update=True
+                )
+            else:
+                result = await self._maintain_launcher(
+                    check_only=action == "check_update"
+                )
+            update["state"] = "succeeded"
+            update["result"] = result
+            update["updateAvailable"] = result == "available"
+        except asyncio.CancelledError:
+            update["state"] = "cancelled"
+            raise
+        except Exception:
+            update["state"] = "failed"
+            raise
+        finally:
+            self._maintenance["progress"] = {}
+            config_manager.runtime_committed(self.config)
+        return self.maintenance_snapshot
+
+    async def _maintain_launcher(self, *, check_only):
+        from . import launcher
+
+        async with self.operation_scope(self._operation):
+            info = self.config.info
+            if not info.launcher_path:
+                raise ValueError("请先选择鹰角启动器")
+            if self.config.is_locked or any(
+                client._held or client._late() for client in self._clients.values()
+            ):
+                raise RuntimeError("托管正在使用启动器，请稍后重试")
+            with acquire(info.launcher_path):
+                target = await asyncio.to_thread(
+                    check_launcher, info.launcher_path, info.channel
+                )
+                return await launcher.drive(
+                    target,
+                    True,
+                    None,
+                    None,
+                    check_only=check_only,
+                    report=self._report_progress,
+                )
 
     @property
     def recovery_pending(self):
@@ -242,19 +322,15 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 client._release()
 
     async def open(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client(device_uid)._launch(device_uid, ticket, update=False)
-
-    async def open_with_launcher(
-        self, device_uid: UUID, *, ticket: LockTicket, prepare: PrepareLaunch
-    ) -> None:
-        """只允许终末地设备交给 MaaEnd 预任务。"""
+        self.check_subscription(device_uid, ticket)
         client = self._client(device_uid)
-        if client.index != "client":
-            raise ValueError("MaaEnd 仅支持终末地客户端")
+        prepare = None
+        if client.index == "client" and ticket is not TRIGGER_TICKET:
+            # 手动启动和其他专项没有本次 MaaEnd 预任务，走启动器自己的启动流程。
+            provider = Plugin.services.get("maaend.v1.pc_launch")
+            if provider is not None:
+                prepare = provider(device_uid, ticket)
         await client._launch(device_uid, ticket, update=False, prepare=prepare)
-
-    async def update_game(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client(device_uid)._launch(device_uid, ticket, update=True)
 
     async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         await self._client(device_uid)._client_action(device_uid, ticket, "close")
@@ -537,7 +613,7 @@ class _Client:
                 return
             await asyncio.sleep(0.5)
 
-    async def _drive_launcher(self, target, *, update, apply_display):
+    async def _drive_launcher(self, target, *, apply_display):
         from . import launcher
 
         clicked = False
@@ -551,9 +627,7 @@ class _Client:
             clicked = True
 
         try:
-            await launcher.drive(target, update, start, lambda: identify(target.client))
-            if update:
-                return None
+            await launcher.drive(target, False, start, lambda: identify(target.client))
             async with asyncio.timeout(300):
                 while not (identity := await self._sync()):
                     await asyncio.sleep(0.5)
@@ -577,7 +651,7 @@ class _Client:
             if not identity and await asyncio.to_thread(_only_other_sessions_running):
                 # 上游检查同名进程时未区分会话。仅在确认跳过启动时用本机驱动补启。
                 return await self._sync() or await self._drive_launcher(
-                    target, update=False, apply_display=False
+                    target, apply_display=False
                 )
             if not identity:
                 raise RuntimeError("当前会话未找到所选终末地客户端")
@@ -603,6 +677,9 @@ class _Client:
                 self.config.info.channel,
             )
             path = target.client
+            if update:
+                # 旧配置可能在本次定位时才补齐启动器路径。
+                self.owner._maintenance_source = (target.launcher, target.channel)
             if prepare is not None and target.game != "endfield":
                 raise ValueError("MaaEnd 仅支持终末地客户端")
             if identity and update:
@@ -621,13 +698,19 @@ class _Client:
                             finally:
                                 self._display.release()
                         if prepare is None:
-                            identity = await self._drive_launcher(
-                                target,
-                                update=update,
-                                apply_display=ticket is not TRIGGER_TICKET,
-                            )
                             if update:
-                                return
+                                from . import launcher
+
+                                return await launcher.drive(
+                                    target,
+                                    True,
+                                    None,
+                                    lambda: identify(target.client),
+                                    report=self.owner._report_progress,
+                                )
+                            identity = await self._drive_launcher(
+                                target, apply_display=ticket is not TRIGGER_TICKET
+                            )
                         else:
                             identity = await self._launch_external(
                                 target, ticket, prepare

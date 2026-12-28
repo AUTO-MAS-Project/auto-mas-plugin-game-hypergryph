@@ -102,6 +102,15 @@ LAUNCHERS: dict[Channel, LauncherInfo] = {
 
 
 @dataclass(frozen=True)
+class LauncherInstallation:
+    """独立维护启动器时不需要选择或安装游戏。"""
+
+    launcher: Path
+    channel: Channel
+    title: str
+
+
+@dataclass(frozen=True)
 class Installation:
     client: Path
     launcher: Path | None
@@ -463,10 +472,15 @@ def installation(
     return target
 
 
-def check_launcher(launcher: Path, channel: Channel) -> None:
-    if Catalog().entries.get(launcher) != channel:
+def check_launcher(launcher: Path, channel: Channel) -> LauncherInstallation:
+    catalog = Catalog()
+    title = LAUNCHERS[channel].title
+    if not title or catalog.entries.get(launcher) != channel:
         raise ValueError("启动器与登记渠道不匹配，请检查安装")
     verify(launcher, channel)
+    if channel == "Bilibili" and catalog.bili_games[launcher] == "arknights":
+        title = "明日方舟"
+    return LauncherInstallation(launcher, channel, title)
 
 
 def current_client(path: Path, launcher: Path | None, channel: Channel) -> Installation:

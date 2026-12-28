@@ -104,7 +104,7 @@ async def test_two_games_custom_paths_override_existing_copy_and_follow_move(
     ctrl = control.EndfieldControl(game)
     monkeypatch.setattr(control, "identify", Mock(return_value=None))
     await ctrl.refresh()
-    assert ctrl.path == game.info.path == moved
+    assert game.info.path == moved
     control.identify.assert_any_call(moved)
     assert game.devices["client"].info.name == "明日方舟：终末地"
     assert game.devices["arknights"].info.name == "明日方舟"
@@ -115,12 +115,12 @@ async def test_two_games_custom_paths_override_existing_copy_and_follow_move(
         with log.open("a", encoding="utf8") as out:
             out.write(location(END, old.parent))
         await ctrl.refresh()
-        assert ctrl.path == moved
+        assert game.info.path == moved
     finally:
         await ctrl._on_device_unsubscribed(uid)
     # 原文件仍在时不重定位。启动前的安装归属校验仍拒绝已知错配。
     await ctrl.refresh()
-    assert ctrl.path == game.info.path == moved
+    assert game.info.path == moved
     with pytest.raises(ValueError, match="安装目录"):
         install.installation(moved, entry, "CN")
 
@@ -198,17 +198,22 @@ async def test_one_launcher_tracks_devices_independently(
     assert other != device and len(game.devices) == 2
     assert game.devices[device].info.status == control.DeviceStatus.ONLINE
     assert game.devices[other].info.status == control.DeviceStatus.OFFLINE
-    drive = AsyncMock()
+    drive = AsyncMock(return_value="ready")
     monkeypatch.setattr(launcher, "drive", drive)
     await game.update_arknights()
     assert drive.await_args.args[0].client == ark and drive.await_args.args[1] is True
-    with pytest.raises(ValueError, match="MaaEnd"):
-        await ctrl.open_with_launcher(other, ticket=TRIGGER_TICKET, prepare=Mock())
+    assert ctrl.maintenance_snapshot["update"]["action"] == "update_arknights"
 
     _, ticket = await GameManager.subscribe(uid, subscriber_id=uuid4())
     try:
         handle = await ctrl.subscribe_device(ticket, device, "终末地")
         second = await ctrl.subscribe_device(ticket, other, "明日方舟")
+        provider = Mock(side_effect=AssertionError("明日方舟不得取得终末地预任务"))
+        monkeypatch.setattr(control.Plugin.services, "get", provider)
+        drive.side_effect = RuntimeError("确认走明日方舟启动器")
+        with pytest.raises(RuntimeError, match="确认走明日方舟启动器"):
+            await second.open()
+        provider.assert_not_called()
         await second.release()
         assert ctrl.device_usage(device) == "终末地"
         assert ctrl.device_usage(other) is None
@@ -274,7 +279,7 @@ async def test_clear_both_paths_and_resolve_by_launcher_without_rebinding(
 
     await GameManager.update(uid, {"info": empty})
     assert game.info.path is None and game.info.arknights_path is None
-    drive = AsyncMock()
+    drive = AsyncMock(return_value="ready")
     monkeypatch.setattr(launcher, "drive", drive)
     await game.update_arknights()
     assert drive.await_args.args[0].client == game.info.arknights_path == ark
@@ -486,9 +491,9 @@ async def test_missing_client_repaired_in_place_and_persisted(
         if action == "refresh":
             await ctrl.refresh()
         elif action == "update":
-            drive = AsyncMock()
+            drive = AsyncMock(return_value="ready")
             monkeypatch.setattr(launcher, "drive", drive)
-            await ctrl.update_game(device, ticket=TRIGGER_TICKET)
+            await ctrl.maintenance("update_game")
             assert drive.await_args.args[0].client == new
         else:
             reserved, ticket = await GameManager.reserve_remote_client(
@@ -738,12 +743,14 @@ async def test_arknights_never_uses_endfield_settings_or_launch(
         lambda *a, **k: [(None, {"name": "Endfield.exe"})],
     )
     assert control.identify(ark) is None
-    prepare = Mock()
-    with pytest.raises(ValueError, match="MaaEnd"):
-        await ctrl.open_with_launcher(
-            game.devices["arknights"].uid, ticket=TRIGGER_TICKET, prepare=prepare
-        )
-    prepare.assert_not_called()
+    provider = Mock(side_effect=AssertionError("明日方舟不得取得终末地预任务"))
+    monkeypatch.setattr(control.Plugin.services, "get", provider)
+    drive = AsyncMock(side_effect=RuntimeError("确认走明日方舟启动器"))
+    monkeypatch.setattr(launcher, "drive", drive)
+    with pytest.raises(RuntimeError, match="确认走明日方舟启动器"):
+        await ctrl.open(game.devices["arknights"].uid, ticket=TRIGGER_TICKET)
+    assert drive.await_args.args[0].client == ark
+    provider.assert_not_called()
 
 
 def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):

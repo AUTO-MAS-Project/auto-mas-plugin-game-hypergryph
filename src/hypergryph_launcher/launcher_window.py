@@ -41,7 +41,7 @@ from auto_mas_core.host import utils_common_game_window as window
 from PIL import Image
 
 from ._window_capture import physical_pixels
-from .installation import Installation, verify
+from .installation import Installation, LauncherInstallation, verify
 
 if sys.platform == "win32":
     import win32con
@@ -67,7 +67,9 @@ def _executable(pid, entry):
     return None
 
 
-def locate(target: Installation, *, require_unique_title: bool = False):
+def locate(
+    target: Installation | LauncherInstallation, *, require_unique_title: bool = False
+):
     """标题按 MaaEnd 区分渠道。B 服和 TapTap 同名，还必须核实当前安装。"""
     entry = target.launcher
     if entry is None:
@@ -160,12 +162,14 @@ class Target:
     hwnd: int
     pid: int
     exe: Path
-    installation: Installation
+    installation: Installation | LauncherInstallation
 
     def wake(self, pause):
         verify(self.exe, self.installation.channel)
         window.activate_window(self.hwnd, label="鹰角启动器", pause=pause)
         pause(5)  # 上游在首次绑定和自更新重绑后等待 Qt 完成首帧绘制。
+        if isinstance(self.installation, LauncherInstallation):
+            return None
         # 与当前窗口所属的启动器版本绑定，自更新后重新取图标。
         path = self.exe.parent / "res" / "icons" / f"{self.installation.game}.ico"
         if not path.is_file():

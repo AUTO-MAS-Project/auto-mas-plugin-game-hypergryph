@@ -49,7 +49,7 @@ from auto_mas_core.host import tools_ocr as _tool_ocr
 from auto_mas_core.utils import get_logger
 from PIL import Image
 
-from .installation import Installation
+from .installation import Installation, LauncherInstallation
 from .launcher_window import locate, selected_game
 
 logger = get_logger("鹰角启动器")
@@ -149,7 +149,49 @@ def _open_platform(install: Installation):
     os.startfile(url)
 
 
-def _drive(install: Installation, update_only, start, client, stop):
+def _launcher_home(frame):
+    """只用已知的主界面状态确认没有更新提示，未知弹窗、黑屏和空白帧都不能算成功。"""
+    actions = _tool_ocr.ocr_image(frame, _ACTION)
+    button = _yellow(frame)
+    return (
+        _started(actions)
+        or _progress(actions)[0]
+        or (
+            button
+            and _text(
+                actions,
+                "开始游戏",
+                "開始遊戲",
+                "play",
+                "更新游戏",
+                "更新遊戲",
+                "update game",
+                "下载游戏",
+                "下載遊戲",
+                "获取游戏",
+                "獲取遊戲",
+                "安装游戏",
+                "安裝遊戲",
+                "download",
+                "get game",
+                "install",
+                "update",
+                within=button,
+            )
+        )
+    )
+
+
+def _drive(
+    install: Installation | LauncherInstallation,
+    update_only,
+    start,
+    client,
+    stop,
+    *,
+    check_only=False,
+    report=None,
+):
     target = None
     frame = None
     icon = None
@@ -160,7 +202,9 @@ def _drive(install: Installation, update_only, start, client, stop):
     selected = progress = None
     last_progress = started
     phase = "打开启动器"
-    game = "明日方舟" if install.game == "arknights" else "终末地"
+    launcher_only = isinstance(install, LauncherInstallation)
+    game = "明日方舟" if not launcher_only and install.game == "arknights" else "终末地"
+    home_seen = False
     try:
         _pause(0, stop)
         path = install.launcher
@@ -171,14 +215,17 @@ def _drive(install: Installation, update_only, start, client, stop):
             if not client():
                 start(partial(_open_platform, install))
             return
-        if install.profile.launch_url:
+        if not launcher_only and not update_only and install.profile.launch_url:
             _open_platform(install)
         elif not locate(install):
+            # 平台链接可能连带唤起游戏，维护时只复用平台已打开的启动器。
+            if install.channel in ("TapTap", "Epic"):
+                raise RuntimeError(f"请从 {install.channel} 打开启动器后再检查更新")
             _pause(0, stop)
             subprocess.Popen([str(path)], cwd=path.parent)
         while time.monotonic() < deadline:
             _pause(0, stop)
-            if client():
+            if not launcher_only and client():
                 if update_only:
                     raise RuntimeError("游戏正在运行，不能单独更新")
                 return
@@ -196,8 +243,17 @@ def _drive(install: Installation, update_only, start, client, stop):
                 target = window
                 frame = selected = None
                 icon = target.wake(lambda t: _pause(t, stop))
+                home_seen = False
+                if report:
+                    version = target.exe.parent.name
+                    report(
+                        phase="launcher",
+                        version=version
+                        if re.fullmatch(r"\d+(?:\.\d+)+", version)
+                        else None,
+                    )
                 if not updating:
-                    phase = f"确认{game}"
+                    phase = "检查启动器" if launcher_only else f"确认{game}"
                     deadline = min(deadline, time.monotonic() + 120)
             try:
                 frame = target.capture()
@@ -283,6 +339,10 @@ def _drive(install: Installation, update_only, start, client, stop):
                         for t, _ in notices
                     )
                 ):
+                    if check_only:
+                        return "available"
+                    if report:
+                        report(phase="patching")
                     target.click(frame, update, stop)
                     phase = "启动器自更新"
                     deadline = time.monotonic() + 600
@@ -311,6 +371,14 @@ def _drive(install: Installation, update_only, start, client, stop):
                 _pause(1, stop)
                 continue
 
+            if launcher_only:
+                # 只检查启动器自己的提示，不选择游戏、不确认游戏补丁、不点击开始。
+                visible = bool(_launcher_home(frame))
+                if home_seen and visible:
+                    return "updated" if patch_target else "no_prompt"
+                home_seen = visible
+                _pause(1, stop)
+                continue
             tab = _icon(frame, icon)
             if not tab:
                 if selected and not updating:
@@ -345,7 +413,7 @@ def _drive(install: Installation, update_only, start, client, stop):
             ):
                 if update_only:
                     logger.info("游戏更新完成" if updating else "游戏已是最新版本")
-                    return
+                    return "updated" if updating else "ready"
                 _pause(0, stop)
                 if client():
                     return
@@ -371,6 +439,8 @@ def _drive(install: Installation, update_only, start, client, stop):
             ):
                 phase = "更新游戏"
                 target.click(frame, button, stop, tab=tab)
+                if report:
+                    report(phase="updating")
                 updating = awaiting_confirmation = True
                 last_progress = now
                 deadline = now + 7200
@@ -385,6 +455,12 @@ def _drive(install: Installation, update_only, start, client, stop):
                         last_progress = now
                         progress = current
                         phase = current[0]
+                        if report:
+                            percent = next(
+                                (value for value in current[1] if value.endswith("%")),
+                                None,
+                            )
+                            report(phase=phase, percent=percent)
             _pause(1, stop)
         raise TimeoutError(f"{phase}超时，请检查 {install.channel} 启动器")
     except _LaunchCancelled:
@@ -404,13 +480,31 @@ def _drive(install: Installation, update_only, start, client, stop):
         raise
 
 
-async def drive(install: Installation, update_only, start, client):
+async def drive(
+    install: Installation | LauncherInstallation,
+    update_only,
+    start,
+    client,
+    *,
+    check_only=False,
+    report=None,
+):
     stop = Event()
+    options = {}
+    if report:
+        loop = asyncio.get_running_loop()
+
+        def emit(**values):
+            loop.call_soon_threadsafe(report, values)
+
+        options["report"] = emit
+    if check_only:
+        options["check_only"] = True
     job = asyncio.create_task(
-        asyncio.to_thread(_drive, install, update_only, start, client, stop)
+        asyncio.to_thread(_drive, install, update_only, start, client, stop, **options)
     )
     try:
-        await asyncio.shield(job)
+        return await asyncio.shield(job)
     except asyncio.CancelledError:
         stop.set()
         # 驱动线程响应停止后再交回控制权，重复取消也不让线程继续点击。

@@ -8,12 +8,12 @@ from typing import Annotated, Literal
 
 from auto_mas_core import (
     STANDARD_BLOCKED_DIRS,
-    TRIGGER_TICKET,
     DualKeyCollection,
     ExecutablePath,
     GameDeviceEntry,
     GameEntry,
     LockTicket,
+    TagItem,
     Trigger,
     UiVisibility,
     collection,
@@ -104,6 +104,8 @@ class EndfieldGame(GameEntry):
             return launcher_entry(Path(path))
 
     class Action(GameEntry.Action):
+        check_update: Trigger = Field(default=None, description="检查启动器更新")
+        update: Trigger = Field(default=None, description="更新启动器")
         update_game: Trigger = Field(default=None, description="只更新终末地")
         update_arknights: Trigger = Field(default=None, description="只更新明日方舟")
 
@@ -180,6 +182,46 @@ class EndfieldGame(GameEntry):
             await self._control.prepare_subscription()
         return await super().lock_s(cascade=cascade)
 
+    @virtual_field("ui.tag")
+    def compute_tag(self) -> TagItem | None:
+        if self._game_control is None:
+            return None
+        snapshot = self._control.maintenance_snapshot
+        if not snapshot:
+            return None
+        update = snapshot["update"]
+        state = update["state"]
+        if state == "running" and (percent := snapshot["progress"].get("percent")):
+            return TagItem(text=percent, color="blue")
+        key = update.get("result") or state
+        color = {
+            "running": "blue",
+            "available": "orange",
+            "failed": "red",
+            "cancelled": "gray",
+        }.get(key, "green")
+        return TagItem(
+            text=f"plugins.hypergryph_launcher.panel.maintenance.{key}", color=color
+        )
+
+    @ui_visibility("action.check_update")
+    def _launcher_visibility(self) -> UiVisibility:
+        if not self.info.launcher_path or self.info.channel == "Steam":
+            return UiVisibility.HIDE
+        return self._vis_actions()
+
+    @ui_visibility("action.update")
+    def _launcher_update_visibility(self) -> UiVisibility:
+        return self._launcher_visibility()
+
+    @trigger_field("action.check_update")
+    async def check_update(self) -> None:
+        await self._control.maintenance("check_update")
+
+    @trigger_field("action.update")
+    async def update_launcher(self) -> None:
+        await self._control.maintenance("update")
+
     @ui_visibility("action.update_game")
     def _update_visibility(self) -> UiVisibility:
         return (
@@ -190,11 +232,7 @@ class EndfieldGame(GameEntry):
 
     @trigger_field("action.update_game")
     async def update_game(self) -> None:
-        if "client" not in self.devices:
-            raise ValueError("终末地尚未安装")
-        await self._control.update_game(
-            self.devices["client"].uid, ticket=TRIGGER_TICKET
-        )
+        await self._control.maintenance("update_game")
 
     @ui_visibility("action.update_arknights")
     def _arknights_update_visibility(self) -> UiVisibility:
@@ -202,11 +240,7 @@ class EndfieldGame(GameEntry):
 
     @trigger_field("action.update_arknights")
     async def update_arknights(self) -> None:
-        if "arknights" not in self.devices:
-            raise ValueError("明日方舟尚未安装")
-        await self._control.update_game(
-            self.devices["arknights"].uid, ticket=TRIGGER_TICKET
-        )
+        await self._control.maintenance("update_arknights")
 
 
 @EndfieldGame.connect(phase="runtime", group="info")

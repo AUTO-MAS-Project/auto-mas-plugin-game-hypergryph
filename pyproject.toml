@@ -31,7 +31,7 @@ Issues = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph/is
 where = ["src"]
 
 [tool.setuptools.package-data]
-hypergryph_launcher = ["py.typed", "i18n/*.json"]
+hypergryph_launcher = ["py.typed", "i18n/*.json", "ui/*.json", "ui/*.js"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
