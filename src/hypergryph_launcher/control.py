@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import subprocess
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -14,11 +15,14 @@ from uuid import UUID
 
 from auto_mas_core import (
     TRIGGER_TICKET,
+    Config,
     DeviceStatus,
     DeviceSubscribeError,
     GameControl,
     LockTicket,
+    config_manager,
 )
+from auto_mas_core.host.config import ConfigAggregateError
 from auto_mas_core.host.utils_common_process_manager import wait_process_window_ready
 from auto_mas_core.host.utils_common_process_operations import iter_scoped_process_info
 from auto_mas_core.services import wait_until_settled
@@ -26,12 +30,13 @@ from auto_mas_core.utils import ProcessInfo, ProcessManager, file_lock
 
 from .display import Display, validate
 from .installation import (
+    Catalog,
     GameUninstalled,
     current_client,
     discover_installations,
     installation,
 )
-from .schema import EndfieldDevice, EndfieldGame
+from .schema import CLIENT_FIELDS, CLIENT_TITLES, EndfieldDevice, EndfieldGame
 
 if sys.platform == "win32":
     import win32ts
@@ -40,6 +45,14 @@ else:
 
 PrepareLaunch = Callable[[str, Path | None], Callable[[], Awaitable[None]]]
 _LATE_SECONDS = 30
+_CLIENT_ERRORS = (
+    ConfigAggregateError,
+    OSError,
+    ValueError,
+    RuntimeError,
+    DeviceSubscribeError,
+    subprocess.TimeoutExpired,
+)
 
 
 def identify(path):
@@ -128,9 +141,141 @@ async def _run_external(target, launch, window):
 
 
 class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
+    """一个渠道的启动器共用操作锁，每款游戏独立持有订阅、进程和恢复状态。"""
+
     def __init__(self, config=None):
         super().__init__(config=config)
         self._operation = asyncio.Lock()
+        self._clients = {key: _Client(self, key) for key in CLIENT_FIELDS}
+
+    @property
+    def busy(self):
+        return self._operation.locked()
+
+    @property
+    def path(self):
+        """保留 MaaEnd 获取本次接管的终末地路径的入口。"""
+        return self._clients["client"].path
+
+    @property
+    def recovery_pending(self):
+        return self._clients["client"].recovery_pending
+
+    def _client(self, uid):
+        if uid not in self.config.devices:
+            raise KeyError("所选游戏设备已不存在")
+        return self._clients[self.config.devices[uid].info.index]
+
+    async def ensure_devices(self):
+        for client in self._clients.values():
+            if client.saved_path:
+                await client.ensure_device()
+
+    async def prepare_subscription(self):
+        # 宿主此时只持有游戏 ID。分身快照前尽量修复两条路径，具体设备在订阅时再校验。
+        async with self.operation_scope(self._operation):
+            for client in self._clients.values():
+                if client.index not in self.config.devices:
+                    continue
+                await client._resolve(defer_missing=len(self.config.devices) > 1)
+
+    async def _installed(self, missing):
+        info = self.config.info
+        if not info.launcher_path:
+            return []
+
+        def discover(entry, channel):
+            return list(Catalog().installed(entry, channel, missing=missing))
+
+        return await asyncio.to_thread(discover, info.launcher_path, info.channel)
+
+    async def _discover_devices(self, errors):
+        info = self.config.info
+        if self.config.is_locked or not info.launcher_path:
+            return
+        missing = set()
+        if not info.path:
+            missing.add("endfield")
+        if not info.arknights_path and info.channel not in ("TapTap", "Epic"):
+            missing.add("arknights")
+        if not missing:
+            return
+
+        found = {target.game: target for target in await self._installed(missing)}
+        for client in self._clients.values():
+            if client.game not in missing:
+                continue
+            try:
+                if target := found.get(client.game):
+                    await client.refresh(target=target)
+                elif client.previous_path:
+                    await client.check_uninstall()
+            except _CLIENT_ERRORS as exc:
+                errors.append(exc)
+
+    async def refresh(self):
+        async with self.operation_scope(self._operation):
+            # 先处理已有路径的移动和卸载；旧档可在此补齐启动器，再枚举新安装的游戏。
+            errors = []
+            for client in self._clients.values():
+                if not client.saved_path:
+                    continue
+                try:
+                    await client.refresh()
+                except _CLIENT_ERRORS as exc:
+                    errors.append(exc)
+            await self._discover_devices(errors)
+            if errors:
+                raise errors[0]
+
+    async def _on_device_subscribed(self, device_uid, expect):
+        async with self.operation_scope(self._operation):
+            await self._client(device_uid).subscribe(expect)
+
+    async def _on_device_unsubscribed(self, device_uid):
+        async with self.operation_scope(self._operation):
+            await self._client(device_uid).unsubscribe()
+
+    async def close_resources(self):
+        async with self.operation_scope(self._operation):
+            for client in self._clients.values():
+                client._release()
+
+    async def open(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._launch(device_uid, ticket, update=False)
+
+    async def open_with_launcher(
+        self, device_uid: UUID, *, ticket: LockTicket, prepare: PrepareLaunch
+    ) -> None:
+        """只允许终末地设备交给 MaaEnd 预任务。"""
+        client = self._client(device_uid)
+        if client.index != "client":
+            raise ValueError("MaaEnd 仅支持终末地客户端")
+        await client._launch(device_uid, ticket, update=False, prepare=prepare)
+
+    async def update_game(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._launch(device_uid, ticket, update=True)
+
+    async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._client_action(device_uid, ticket, "close")
+
+    async def show(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._client_action(device_uid, ticket, "show")
+
+    async def hide(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._client_action(device_uid, ticket, "hide")
+
+    async def maximize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._client_action(device_uid, ticket, "maximize")
+
+    async def minimize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
+        await self._client(device_uid)._client_action(device_uid, ticket, "minimize")
+
+
+class _Client:
+    def __init__(self, owner: EndfieldControl, index: str):
+        self.owner = owner
+        self.index = index
         self._held = None
         self._expect = {}
         self._target = None
@@ -139,8 +284,21 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         self._resolved = None
 
     @property
-    def busy(self):
-        return self._operation.locked()
+    def config(self):
+        return self.owner.config
+
+    @property
+    def saved_path(self):
+        return getattr(self.config.info, CLIENT_FIELDS[self.index])
+
+    @property
+    def game(self):
+        return "endfield" if self.index == "client" else "arknights"
+
+    @property
+    def previous_path(self):
+        device = self.config.devices.get(self.index)
+        return device.info.previous_path if device else None
 
     @property
     def recovery_pending(self):
@@ -148,27 +306,40 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
     @property
     def path(self):
-        if not self.config.info.path:
+        if not self.saved_path:
             raise ValueError("请先指定游戏客户端")
         if self._resolved:
             return self._resolved
-        return Path(self.config.info.path).resolve()
+        return Path(self.saved_path).resolve()
 
-    async def _resolve(self):
+    async def _resolve(self, *, target=None, defer_missing=False):
         # 同一张设备票或迟到启动期间保持客户端身份，直到释放设备。
         if self._held or self._late():
             return
         info = self.config.info
-        if not info.path:
-            self._resolved = None
-            return
-        path = Path(info.path).resolve()
-        target = await asyncio.to_thread(
-            current_client, path, info.launcher_path, info.channel
-        )
+        path = Path(self.saved_path).resolve() if self.saved_path else None
+        try:
+            if path:
+                target = await asyncio.to_thread(
+                    current_client, path, info.launcher_path, info.channel
+                )
+            elif target is None:
+                # 清空路径表示恢复自动识别。操作已有设备时也只找同一启动器下的同一款游戏。
+                found = await self.owner._installed({self.game})
+                if not found:
+                    raise ValueError(
+                        f"启动器未确认{CLIENT_TITLES[self.index]}的安装目录"
+                    )
+                target = found[0]
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            # 另一台设备的路径暂不可读，可以等订阅具体设备时复查。
+            # 已识别到新位置后的归属冲突必须在下发分身快照之前拦截。
+            if defer_missing:
+                return
+            raise
         current = target.client
-        previous = self._resolved or path
-        if previous != current:
+        previous = self._resolved or path or self.previous_path
+        if previous and previous != current:
             old = Display(previous, info.channel)
             if old.pending:
                 guard = acquire(previous)
@@ -179,29 +350,38 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 finally:
                     old.release()
                     guard.close()
-        if (
-            current != path or target.launcher != info.launcher_path
-        ) and not self.config.is_locked:
+        if current != path or target.launcher != info.launcher_path:
+            # 只允许接管已通过配置校验的目标。锁前未能写回的路径不能在分身绕过校验。
+            if self.config.is_locked:
+                raise ValueError("设备安装位置已变更，当前托管结束后请重试")
             await self.config.save_location(target)
         self._resolved = current
 
-    async def prepare_subscription(self):
-        async with self.operation_scope(self._operation):
-            await self._resolve()
+    async def check_uninstall(self):
+        # 清空路径后没有安装候选，仍按原位置核对明确卸载记录。旧路径不作为启动候选。
+        info = self.config.info
+        try:
+            await asyncio.to_thread(
+                current_client, self.previous_path, info.launcher_path, info.channel
+            )
+        except GameUninstalled as exc:
+            await self._remove_uninstalled(exc.launcher)
 
-    async def _remove_uninstalled(self):
+    async def _remove_uninstalled(self, launcher):
         entry = self.config
         if (
-            "client" not in entry.devices
+            self.index not in entry.devices
             or entry.is_locked
             or self._held
             or self._late()
         ):
             return
-        device = entry.devices["client"]
-        if self.device_usage(device.uid) is not None or device.is_locked:
+        device = entry.devices[self.index]
+        if self.owner.device_usage(device.uid) is not None or device.is_locked:
             return
-        path = self.path
+        path = self.saved_path or self.previous_path
+        if not path:
+            return
         guard = acquire(path)
         try:
             if path.is_file() or await asyncio.to_thread(identify, path):
@@ -212,24 +392,42 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                     old.restore()
                 finally:
                     old.release()
-            entry.devices.remove(device.uid)
-            await entry.devices.commit()
+            async with config_manager.transaction():
+                entry.devices.remove(device.uid)
+                await entry.devices.commit()
+                if not entry.info.launcher_path:
+                    # 仅有旧版默认客户端路径的配置，卸载后仍可管理同一启动器的另一款游戏。
+                    await entry.update(
+                        EndfieldGame.model_validate(
+                            {
+                                "info": {
+                                    CLIENT_FIELDS[self.index]: None,
+                                    "launcher_path": launcher,
+                                }
+                            }
+                        )
+                    )
             self._resolved = self._display = self._target = None
         finally:
             guard.close()
 
-    async def ensure_devices(self):
-        entry = self.config
-        if "client" not in entry.devices:
-            entry.devices.add(
+    async def ensure_device(self):
+        devices = self.config.devices
+        title = CLIENT_TITLES[self.index]
+        if self.index not in devices:
+            devices.add(
                 EndfieldDevice,
-                payload={"info": {"index": "client", "name": entry.info.name}},
+                payload={"info": {"index": self.index, "name": title}},
             )
-            await entry.devices.commit()
+            await devices.commit()
+        elif devices[self.index].info.name != title:
+            device = devices[self.index]
+            device.info.name = title
+            await device.commit()
 
     async def _sync(self):
-        await self.ensure_devices()
         path = self.path
+        await self.ensure_device()
         channel = self.config.info.channel
         if (
             self._display is None
@@ -238,53 +436,52 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         ):
             self._display = Display(path, channel)
         identity = await asyncio.to_thread(identify, path)
-        device = self.config.devices["client"]
+        device = self.config.devices[self.index]
         status = DeviceStatus.ONLINE if identity else DeviceStatus.OFFLINE
         if status != device.info.status:
             device.info.status = status
             await device.commit()
         return identity
 
-    async def refresh(self):
-        async with self.operation_scope(self._operation):
-            try:
-                await self._resolve()
-            except GameUninstalled:
-                await self._remove_uninstalled()
-                return
-            if (
-                await self._sync()
-                or self._held
-                or self._late()
-                or not self._display.pending
-            ):
-                return
-            # 保留的客户端可能由用户退出。先排除其他控制器接管，再复核进程。
-            try:
-                guard = acquire(self.path)
-            except DeviceSubscribeError:
-                return
-            try:
-                if not await self._sync():
-                    self._display.restore()
-            finally:
-                self._display.release()
-                guard.close()
+    async def refresh(self, *, target=None):
+        try:
+            await self._resolve(target=target)
+        except GameUninstalled as exc:
+            await self._remove_uninstalled(exc.launcher)
+            return
+        if (
+            await self._sync()
+            or self._held
+            or self._late()
+            or not self._display.pending
+        ):
+            return
+        # 保留的客户端可能由用户退出。先排除其他控制器接管，再复核进程。
+        try:
+            guard = acquire(self.path)
+        except DeviceSubscribeError:
+            return
+        try:
+            if not await self._sync():
+                self._display.restore()
+        finally:
+            self._display.release()
+            guard.close()
 
-    async def _on_device_subscribed(self, device_uid, expect):
-        async with self.operation_scope(self._operation):
-            await self._resolve()
-            self._expect = validate(expect)
-            self._held = acquire(self.path)
-            self._target = None
+    async def subscribe(self, expect):
+        await self._resolve()
+        self._expect = validate(expect)
+        self._held = acquire(self.path)
+        self._target = None
 
-    async def _on_device_unsubscribed(self, device_uid):
-        async with self.operation_scope(self._operation):
-            try:
-                if not await self._sync() and self._display.lock and not self._late():
-                    self._display.restore()
-            finally:
-                self._release()
+    async def unsubscribe(self):
+        if not self._held:
+            return
+        try:
+            if not await self._sync() and self._display.lock and not self._late():
+                self._display.restore()
+        finally:
+            self._release()
 
     def _release(self):
         if self._display:
@@ -295,18 +492,14 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         self._expect = {}
         self._target = None
 
-    async def close_resources(self):
-        async with self.operation_scope(self._operation):
-            self._release()
-
     @asynccontextmanager
     async def _access(self, uid, ticket, *, update=False):
-        self.check_subscription(uid, ticket)
-        async with self.operation_scope(self._operation):
-            self.check_subscription(uid, ticket)
+        self.owner.check_subscription(uid, ticket)
+        async with self.owner.operation_scope(self.owner._operation):
+            self.owner.check_subscription(uid, ticket)
             if uid not in self.config.devices:
                 raise KeyError("所选游戏设备已不存在")
-            if update and (self.device_usage(uid) is not None or self._held):
+            if update and (self.owner.device_usage(uid) is not None or self._held):
                 raise RuntimeError("托管正在使用，不能更新游戏")
             await self._resolve()
             temporary = None if self._held else acquire(self.path)
@@ -448,18 +641,6 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             if await self._sync() != identity:
                 raise RuntimeError("等待窗口期间游戏客户端已改变")
 
-    async def open(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._launch(device_uid, ticket, update=False)
-
-    async def open_with_launcher(
-        self, device_uid: UUID, *, ticket: LockTicket, prepare: PrepareLaunch
-    ) -> None:
-        """专项按已校验的渠道和路径准备启动操作。客户端已运行时仅接管该安装。"""
-        await self._launch(device_uid, ticket, update=False, prepare=prepare)
-
-    async def update_game(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._launch(device_uid, ticket, update=True)
-
     async def _client_action(self, uid, ticket, action):
         async with self._access(uid, ticket) as identity:
             if not identity:
@@ -510,41 +691,35 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             finally:
                 await proc.clear()
 
-    async def close(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client_action(device_uid, ticket, "close")
-
-    async def show(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client_action(device_uid, ticket, "show")
-
-    async def hide(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client_action(device_uid, ticket, "hide")
-
-    async def maximize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client_action(device_uid, ticket, "maximize")
-
-    async def minimize(self, device_uid: UUID, *, ticket: LockTicket) -> None:
-        await self._client_action(device_uid, ticket, "minimize")
-
 
 def _discover():
-    result = []
+    groups = {}
     for target in discover_installations():
-        label = {"CN": "官服", "Bilibili": "B服", "Global": "国际服"}.get(
-            target.channel, target.channel
-        )
-        title = "明日方舟" if target.game == "arknights" else "明日方舟：终末地"
-        result.append(
-            EndfieldGame(
-                info=EndfieldGame.Info(
-                    name=f"{title}（{label}）",
-                    path=target.client,
-                    launcher_path=target.launcher,
-                    channel=target.channel,
-                )
+        key = (target.launcher or target.client, target.channel)
+        if key not in groups:
+            label = {"CN": "官服", "Bilibili": "B服", "Global": "国际服"}.get(
+                target.channel, target.channel
             )
-        )
-    return result
+            name = f"鹰角启动器（{label}）" if target.launcher else "终末地（Steam）"
+            if target.channel == "Bilibili":
+                title = "明日方舟" if target.game == "arknights" else "终末地"
+                name = f"{title}（B服）"
+            groups[key] = {
+                "name": name,
+                "launcher_path": target.launcher,
+                "channel": target.channel,
+            }
+        field = "arknights_path" if target.game == "arknights" else "path"
+        groups[key][field] = target.client
+    return [EndfieldGame(info=EndfieldGame.Info(**info)) for info in groups.values()]
 
 
 async def search_installed() -> list[EndfieldGame]:
-    return await asyncio.to_thread(_discover)
+    found = await asyncio.to_thread(_discover)
+    # 宿主仅比较 info.path；同一启动器后装的另一款游戏应由刷新补为设备。
+    installed = {
+        game.info.launcher_path
+        for game in Config.GameConfig.values()
+        if isinstance(game, EndfieldGame) and game.info.launcher_path
+    }
+    return [game for game in found if game.info.launcher_path not in installed]

@@ -239,6 +239,10 @@ def _owner(path: Path) -> Path | None:
 class GameUninstalled(ValueError):
     """启动器确认该游戏已移除，且已保存的客户端确实不存在。"""
 
+    def __init__(self, launcher: Path):
+        super().__init__("启动器已移除此游戏")
+        self.launcher = launcher
+
 
 class Catalog:
     """一次识别使用同一份登记和配置。绑定键为启动器与游戏，不能只按渠道匹配。"""
@@ -323,19 +327,12 @@ class Catalog:
     def missing_client(
         self, path: Path, launcher: Path | None, channel: Channel
     ) -> Installation:
-        """仅在旧文件消失后定位同款游戏。旧档没有启动器时必须能唯一确定所属安装。"""
+        """仅在旧文件消失后定位同款游戏，不能用当前唯一的同渠道安装推断旧档归属。"""
         game = path.stem.lower()
         if launcher is None and channel != "Steam":
             launcher = _owner(path)
             if launcher is None:
-                matches = [
-                    p
-                    for (p, title), client in self.paths.items()
-                    if p and title == game and client and self.entries.get(p) == channel
-                ]
-                if len(matches) != 1:
-                    raise ValueError("无法唯一确定原游戏的启动器，请检查安装")
-                launcher = matches[0]
+                raise ValueError("无法确定原游戏的启动器，请重新选择启动器和客户端")
         if launcher and self.entries.get(launcher) != channel:
             raise ValueError("启动器登记渠道已改变，请检查安装")
         key = launcher, game
@@ -345,7 +342,7 @@ class Catalog:
             and self.removed.get(key) == path.parent
             and not self._other_registration(launcher, game)
         ):
-            raise GameUninstalled("启动器已移除此游戏")
+            raise GameUninstalled(launcher)
         # 搜索可展示旧版默认目录候选，但不能据此覆盖现有实例。
         if not current:
             raise ValueError("启动器未确认该游戏的安装目录，请检查安装")
@@ -442,6 +439,21 @@ class Catalog:
             if len(matches) == 1:
                 yield matches[0]
 
+    def installed(self, entry: Path | None, channel: Channel, *, missing=None):
+        """同一启动器可提供多款游戏。单款未安装或校验失败不影响其他设备。"""
+        candidates = (
+            self.candidates(entry) if entry else [self.paths.get((None, "endfield"))]
+        )
+        for path in candidates:
+            if not path or (missing is not None and path.stem.lower() not in missing):
+                continue
+            try:
+                target = self.check(path, entry, channel)
+                target.verify_files()
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                continue
+            yield target
+
 
 def installation(
     path: Path | None, launcher: Path | None = None, channel: Channel | None = None
@@ -449,6 +461,12 @@ def installation(
     target = Catalog().check(path, launcher, channel)
     target.verify_files()
     return target
+
+
+def check_launcher(launcher: Path, channel: Channel) -> None:
+    if Catalog().entries.get(launcher) != channel:
+        raise ValueError("启动器与登记渠道不匹配，请检查安装")
+    verify(launcher, channel)
 
 
 def current_client(path: Path, launcher: Path | None, channel: Channel) -> Installation:
@@ -499,17 +517,4 @@ def discover_installations() -> Iterator[Installation]:
     for entry, channel in [*catalog.entries.items(), (None, "Steam")]:
         if not channel:
             continue
-        candidates = (
-            catalog.candidates(entry)
-            if entry
-            else [catalog.paths.get((None, "endfield"))]
-        )
-        for path in candidates:
-            if not path:
-                continue
-            try:
-                target = catalog.check(path, entry, channel)
-                target.verify_files()
-            except (OSError, ValueError, subprocess.TimeoutExpired):
-                continue
-            yield target
+        yield from catalog.installed(entry, channel)

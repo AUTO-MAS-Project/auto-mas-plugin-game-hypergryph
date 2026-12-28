@@ -647,8 +647,8 @@ async def test_rejected_click_and_external_exit_restore_display(files, monkeypat
             state[key, name] = value
 
     monkeypatch.setattr(display, "_write", write)
-    ctrl._display.apply({"auto_hdr": "Enable"})
-    ctrl._display.release()
+    ctrl._clients["client"]._display.apply({"auto_hdr": "Enable"})
+    ctrl._clients["client"]._display.release()
     monkeypatch.setattr(control, "identify", lambda _: (42, 123))
     await ctrl.refresh()
     assert state and ctrl.recovery_pending

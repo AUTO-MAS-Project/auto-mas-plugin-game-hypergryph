@@ -27,7 +27,22 @@ from auto_mas_core import (
 from auto_mas_core.host.core import GameManager
 from pydantic import Field, StrictStr, field_validator
 
-from .installation import Channel, Installation, installation, launcher_entry
+from .installation import (
+    Channel,
+    Installation,
+    check_launcher,
+    installation,
+    launcher_entry,
+)
+
+# 宿主升级旧 MaaEnd 配置时用 client 绑定终末地。编号与设备 UUID 一起保留。
+CLIENT_FIELDS = {"client": "path", "arknights": "arknights_path"}
+CLIENT_TITLES = {"client": "明日方舟：终末地", "arknights": "明日方舟"}
+ClientExecutable = Annotated[
+    Path | None,
+    path_policy(kind="file", extensions=("exe",), blocked_dirs=STANDARD_BLOCKED_DIRS),
+]
+ClientPath = Annotated[ClientExecutable, ui(span=24, format="optional")]
 
 
 class EndfieldDevice(GameDeviceEntry):
@@ -37,13 +52,20 @@ class EndfieldDevice(GameDeviceEntry):
         index: Annotated[StrictStr, ui(visibility=UiVisibility.DISABLE)] = Field(
             default="client", description="客户端设备编号"
         )
+        # 清空后仅供核对卸载记录和恢复原显示设置，不能拿来启动游戏。
+        previous_path: Annotated[ClientExecutable, ui(visibility=UiVisibility.HIDE)] = (
+            None
+        )
 
     info: Info = Field(default_factory=Info)  # pyright: ignore[reportIncompatibleVariableOverride]
 
     @virtual_field("ui.recovery_pending")
     def _get_recovery_pending(self) -> bool:
         return bool(
-            self._game and self._game._game_control and self._control.recovery_pending
+            self.info.index == "client"
+            and self._game
+            and self._game._game_control
+            and self._control.recovery_pending
         )
 
 
@@ -53,23 +75,25 @@ class EndfieldGame(GameEntry):
         channel: Annotated[Channel, ui(span=24)] = Field(
             default="CN", description="发行渠道"
         )
-        # 移动客户端后，旧路径即使已消失也要保留游戏标识，供控制器重新识别。
-        path: Annotated[
-            Path | None,
-            path_policy(
-                kind="file", extensions=("exe",), blocked_dirs=STANDARD_BLOCKED_DIRS
-            ),
-            ui(span=24),
-        ] = Field(default=None, description="游戏客户端")
         launcher_path: Annotated[ExecutablePath, ui(span=24)] = Field(
             default=None, description="鹰角启动器"
         )
+        # 分开记录路径。保留原字段供宿主升级、分身快照和旧版 MaaEnd 使用。
+        path: ClientPath = Field(default=None, description="终末地客户端")
+        arknights_path: ClientPath = Field(default=None, description="明日方舟客户端")
 
         @field_validator("path")
         @classmethod
         def validate_client(cls, path):
-            if path and path.name.lower() not in ("endfield.exe", "arknights.exe"):
-                raise ValueError("请选择 Endfield.exe 或 Arknights.exe")
+            if path and path.name.lower() != "endfield.exe":
+                raise ValueError("请选择终末地客户端 Endfield.exe")
+            return path
+
+        @field_validator("arknights_path")
+        @classmethod
+        def validate_arknights(cls, path):
+            if path and path.name.lower() != "arknights.exe":
+                raise ValueError("请选择明日方舟客户端 Arknights.exe")
             return path
 
         @field_validator("launcher_path", mode="before")
@@ -80,7 +104,8 @@ class EndfieldGame(GameEntry):
             return launcher_entry(Path(path))
 
     class Action(GameEntry.Action):
-        update_game: Trigger = Field(default=None, description="只更新游戏")
+        update_game: Trigger = Field(default=None, description="只更新终末地")
+        update_arknights: Trigger = Field(default=None, description="只更新明日方舟")
 
     info: Info = Field(default_factory=Info)
     action: Annotated[Action, ui(visibility=lambda entry: entry._vis_actions())] = (
@@ -90,22 +115,46 @@ class EndfieldGame(GameEntry):
         EndfieldDevice, collection_type=DualKeyCollection
     )
 
-    async def check_installation(self) -> None:
-        if self.info.path or self.info.launcher_path:
-            target = await asyncio.to_thread(
-                installation, self.info.path, self.info.launcher_path, self.info.channel
-            )
-            if target.launcher and not self.info.launcher_path:
-                self.info.launcher_path = target.launcher
-                await self.commit()
+    async def check_installation(self, changed=None) -> None:
+        # 暂存值只对提交任务可见。先在本任务取值再在线程里检查安装。
+        info = self.info
+        launcher = info.launcher_path
+        if not (launcher or info.path or info.arknights_path):
+            raise ValueError("请选择鹰角启动器或已安装的游戏客户端")
+        for field in CLIENT_FIELDS.values():
+            if changed in CLIENT_FIELDS.values() and changed != field:
+                continue
+            path = getattr(info, field)
+            if path:
+                target = await asyncio.to_thread(
+                    installation, path, launcher, info.channel
+                )
+                launcher = target.launcher
+        if launcher and not (info.path or info.arknights_path):
+            await asyncio.to_thread(check_launcher, launcher, info.channel)
+        if self.parent is not None:
+            for other in self.parent.values():
+                if not isinstance(other, EndfieldGame) or other.uid == self.uid:
+                    continue
+                if launcher and other.info.launcher_path == launcher:
+                    raise ValueError("该启动器已添加，请在已有实例中刷新设备")
+                if (
+                    info.arknights_path
+                    and other.info.arknights_path == info.arknights_path
+                ):
+                    raise ValueError("明日方舟客户端已由其他启动器实例使用")
+        if launcher and not self.info.launcher_path:
+            self.info.launcher_path = launcher
+            await self.commit()
 
     async def save_location(self, target: Installation) -> None:
         """只修改原实例的路径，交给配置框架校验、通知和持久化。"""
-        fields = {"path": target.client}
+        field = "arknights_path" if target.game == "arknights" else "path"
+        fields = {field: target.client}
         if target.launcher and not self.info.launcher_path:
             fields["launcher_path"] = target.launcher
         change = type(self).model_validate({"info": fields})
-        if change.info.path != target.client:
+        if getattr(change.info, field) != target.client:
             raise ValueError("新游戏目录不符合路径要求")
         ticket = await self.try_lock_x(cascade=False)
         if ticket is None:
@@ -126,7 +175,7 @@ class EndfieldGame(GameEntry):
             not cascade
             and not self.is_locked
             and self._game_control is not None
-            and self.info.path
+            and self.devices
         ):
             await self._control.prepare_subscription()
         return await super().lock_s(cascade=cascade)
@@ -142,19 +191,38 @@ class EndfieldGame(GameEntry):
     @trigger_field("action.update_game")
     async def update_game(self) -> None:
         if "client" not in self.devices:
-            raise ValueError("游戏尚未安装")
+            raise ValueError("终末地尚未安装")
         await self._control.update_game(
             self.devices["client"].uid, ticket=TRIGGER_TICKET
+        )
+
+    @ui_visibility("action.update_arknights")
+    def _arknights_update_visibility(self) -> UiVisibility:
+        return self._vis_actions() if "arknights" in self.devices else UiVisibility.HIDE
+
+    @trigger_field("action.update_arknights")
+    async def update_arknights(self) -> None:
+        if "arknights" not in self.devices:
+            raise ValueError("明日方舟尚未安装")
+        await self._control.update_game(
+            self.devices["arknights"].uid, ticket=TRIGGER_TICKET
         )
 
 
 @EndfieldGame.connect(phase="runtime", group="info")
 async def check_path_change(sender, event):
     if (
-        event.field in ("path", "launcher_path", "channel")
+        event.field in ("path", "arknights_path", "launcher_path", "channel")
         and event.value != event.old_value
     ):
-        await sender.check_installation()
+        await sender.check_installation(event.field)
+        for index, field in CLIENT_FIELDS.items():
+            if event.field == field and index in sender.devices:
+                device = sender.devices[index]
+                previous = None if event.value else event.old_value
+                if device.info.previous_path != previous:
+                    device.info.previous_path = previous
+                    await device.commit()
 
 
 GAME_TYPE_KEY = "hypergryph_launcher"
