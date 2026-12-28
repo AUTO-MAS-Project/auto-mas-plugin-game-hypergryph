@@ -65,7 +65,6 @@ class Plugin(GameAdapterPlugin):
             if self._controls.get(sender.uid) is not control:
                 return
             try:
-                await control.ensure_devices()
                 await control.refresh()
             except Exception:
                 logger.exception("游戏暂不可用，保留配置")

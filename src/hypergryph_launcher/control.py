@@ -25,7 +25,12 @@ from auto_mas_core.services import wait_until_settled
 from auto_mas_core.utils import ProcessInfo, ProcessManager, file_lock
 
 from .display import Display, validate
-from .installation import current_client, discover_installations, installation
+from .installation import (
+    GameUninstalled,
+    current_client,
+    discover_installations,
+    installation,
+)
 from .schema import EndfieldDevice, EndfieldGame
 
 if sys.platform == "win32":
@@ -158,9 +163,10 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             self._resolved = None
             return
         path = Path(info.path).resolve()
-        current = await asyncio.to_thread(
+        target = await asyncio.to_thread(
             current_client, path, info.launcher_path, info.channel
         )
+        current = target.client
         previous = self._resolved or path
         if previous != current:
             old = Display(previous, info.channel)
@@ -173,7 +179,44 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 finally:
                     old.release()
                     guard.close()
+        if (
+            current != path or target.launcher != info.launcher_path
+        ) and not self.config.is_locked:
+            await self.config.save_location(target)
         self._resolved = current
+
+    async def prepare_subscription(self):
+        async with self.operation_scope(self._operation):
+            await self._resolve()
+
+    async def _remove_uninstalled(self):
+        entry = self.config
+        if (
+            "client" not in entry.devices
+            or entry.is_locked
+            or self._held
+            or self._late()
+        ):
+            return
+        device = entry.devices["client"]
+        if self.device_usage(device.uid) is not None or device.is_locked:
+            return
+        path = self.path
+        guard = acquire(path)
+        try:
+            if path.is_file() or await asyncio.to_thread(identify, path):
+                return
+            old = Display(path, entry.info.channel)
+            if old.pending:
+                try:
+                    old.restore()
+                finally:
+                    old.release()
+            entry.devices.remove(device.uid)
+            await entry.devices.commit()
+            self._resolved = self._display = self._target = None
+        finally:
+            guard.close()
 
     async def ensure_devices(self):
         entry = self.config
@@ -204,7 +247,11 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
     async def refresh(self):
         async with self.operation_scope(self._operation):
-            await self._resolve()
+            try:
+                await self._resolve()
+            except GameUninstalled:
+                await self._remove_uninstalled()
+                return
             if (
                 await self._sync()
                 or self._held

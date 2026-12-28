@@ -1,13 +1,18 @@
 """只回放安装元数据，不依赖实际登录、桌面、盘符和文件签名。"""
 
 import json
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
-from auto_mas_core import TRIGGER_TICKET
+from app.config import ConfigCollection
+from auto_mas_core import TRIGGER_TICKET, Config, config_manager
+from auto_mas_core.host.core import GameManager
 
-from hypergryph_launcher import control, display, platforms
+from hypergryph_launcher import control, display, launcher, platforms
 from hypergryph_launcher import installation as install
+from hypergryph_launcher.plugin import check_added_game
 from hypergryph_launcher.schema import EndfieldGame
 
 END = "24dab91fe61d1e55938b25b74963cbc5"
@@ -99,7 +104,7 @@ async def test_two_games_custom_paths_override_existing_copy_and_follow_move(
     ctrl = control.EndfieldControl(game)
     monkeypatch.setattr(control, "identify", Mock(return_value=None))
     await ctrl.refresh()
-    assert ctrl.path == moved
+    assert ctrl.path == game.info.path == moved
     control.identify.assert_called_with(moved)
     uid = game.devices["client"].uid
     await ctrl._on_device_subscribed(uid, {})
@@ -110,8 +115,11 @@ async def test_two_games_custom_paths_override_existing_copy_and_follow_move(
         assert ctrl.path == moved
     finally:
         await ctrl._on_device_unsubscribed(uid)
+    # 原文件仍在时不重定位。启动前的安装归属校验仍拒绝已知错配。
     await ctrl.refresh()
-    assert ctrl.path == old
+    assert ctrl.path == game.info.path == moved
+    with pytest.raises(ValueError, match="安装目录"):
+        install.installation(moved, entry, "CN")
 
 
 def test_game_config_pairs_threads_and_ignores_non_games(registered, tmp_path):
@@ -155,7 +163,187 @@ def test_invalid_or_cleared_location_never_selects_residual(registered, bad):
     )
     assert list(install.discover_installations()) == []
     with pytest.raises(ValueError):
-        install.current_client(old, entry, "CN")
+        install.installation(old, entry, "CN")
+
+
+@pytest.mark.parametrize("action", ["refresh", "update", "subscribe"])
+async def test_missing_client_repaired_in_place_and_persisted(
+    registered, tmp_path, monkeypatch, action
+):
+    entry, log = registered
+    old = touch(tmp_path / "旧位置/Endfield.exe")
+    new = touch(tmp_path / "自定义目录/Endfield.exe")
+    log.write_text(
+        project("endfield", END) + location(END, old.parent), encoding="utf8"
+    )
+    config_file = tmp_path / "games.yaml"
+    games = ConfigCollection.build([EndfieldGame], file=config_file)
+    monkeypatch.setattr(Config, "GameConfig", games)
+    await games.activate()
+    uid = games.add(
+        EndfieldGame, payload={"info": {"path": str(old), "launcher_path": str(entry)}}
+    )
+    await games.commit()
+    game = games[uid]
+    ctrl = GameManager.create_control(
+        config=game, control_class=control.EndfieldControl
+    )
+    monkeypatch.setattr(control, "identify", Mock(return_value=None))
+    await ctrl.refresh()
+    device = game.devices["client"].uid
+    old.unlink()
+    with log.open("a", encoding="utf8") as out:
+        out.write(location(END, new.parent))
+    try:
+        if action == "refresh":
+            await ctrl.refresh()
+        elif action == "update":
+            drive = AsyncMock()
+            monkeypatch.setattr(launcher, "drive", drive)
+            await ctrl.update_game(device, ticket=TRIGGER_TICKET)
+            assert drive.await_args.args[0].client == new
+        else:
+            reserved, ticket = await GameManager.reserve_remote_client(
+                uid, device, subscriber_id=uuid4(), usage="test"
+            )
+            try:
+                assert reserved.info.path == new and reserved.is_locked
+            finally:
+                await GameManager.unsubscribe(ticket)
+        assert game.info.path == new and game.devices["client"].uid == device
+        await config_manager.flush()
+    finally:
+        config_manager.unregister_root(games)
+    restored = ConfigCollection.build([EndfieldGame], file=config_file)
+    try:
+        await restored.activate()
+        assert restored[uid].info.path == new
+        assert restored[uid].devices["client"].uid == device
+    finally:
+        config_manager.unregister_root(restored)
+
+
+@pytest.mark.parametrize("manual_add", [True, False])
+async def test_external_path_only_binds_launcher_before_move(
+    registered, tmp_path, monkeypatch, manual_add
+):
+    entry, log = registered
+    client = touch(tmp_path / "原位置/Endfield.exe")
+    new = touch(tmp_path / "改目录/Endfield.exe")
+    log.write_text(
+        project("endfield", END) + location(END, client.parent), encoding="utf8"
+    )
+    games = ConfigCollection.build([EndfieldGame])
+    monkeypatch.setattr(Config, "GameConfig", games)
+    await games.activate()
+    if manual_add:
+        games.connect(check_added_game, phase="runtime", kind="add")
+    uid = games.add(EndfieldGame, payload={"info": {"path": str(client)}})
+    await games.commit()
+    game = games[uid]
+    if manual_add:
+        assert game.info.launcher_path == entry
+    ctrl = control.EndfieldControl(game)
+    monkeypatch.setattr(control, "identify", lambda path: None)
+    await ctrl.refresh()
+    assert game.info.launcher_path == entry
+    client.unlink()
+    another = touch(tmp_path / "other/Launcher.exe")
+    different = touch(tmp_path / "另一套游戏/Endfield.exe")
+    other_log = profile(tmp_path, another, "abYeZZ16BPluCFyT", 2)
+    other_log.write_text(
+        project("endfield", END) + location(END, different.parent), encoding="utf8"
+    )
+    monkeypatch.setattr(
+        install, "registered_launchers", lambda: {entry: "CN", another: "CN"}
+    )
+    with log.open("a", encoding="utf8") as out:
+        out.write(location(END, new.parent))
+    await ctrl.refresh()
+    assert game.info.path == new and game.info.launcher_path == entry
+
+
+async def test_refresh_removes_only_confirmed_uninstall_and_can_rediscover(
+    registered, tmp_path, monkeypatch
+):
+    entry, log = registered
+    client = touch(tmp_path / "自定义目录/Arknights.exe")
+    history = project("arknights", ARK) + location(ARK, client.parent)
+    log.write_text(history, encoding="utf8")
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(client), "launcher_path": str(entry)}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    monkeypatch.setattr(control, "identify", Mock(return_value=None))
+    await ctrl.refresh()
+    uid = game.devices["client"].uid
+    client.unlink()
+    for update in [
+        location(ARK, "relative"),
+        location(ARK, ""),
+        record(
+            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:true"
+        ),
+    ]:
+        log.write_text(history + update, encoding="utf8")
+        with pytest.raises(ValueError):
+            await ctrl.refresh()
+        assert game.devices["client"].uid == uid
+    log.write_text(
+        history
+        + record(
+            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:false"
+        ),
+        encoding="utf8",
+    )
+    await ctrl.refresh()
+    await ctrl.refresh()
+    assert "client" not in game.devices and game.info.path == client
+    new = touch(tmp_path / "重新安装/Arknights.exe")
+    # 卸载后重装不一定再发位置变化通知，后续成功读取的配置必须能撤销删除判定。
+    with log.open("a", encoding="utf8") as out:
+        out.write(record(f"clgu enter ReadGameConfig strGameInstallPath:{new.parent}"))
+        out.write(
+            record(
+                f"clgu leave ReadGameConfig bParseUninstallInfo:false, strEntry:Arknights.exe, strRegion:cn, strGameUUID:{ARK}, strUninstallPath:"
+            )
+        )
+    await ctrl.refresh()
+    assert game.info.path == new
+    assert game.devices["client"].uid == uid
+
+    # 相同游戏在原目录卸载的历史，不能删除新目录暂时缺文件的设备。
+    new.unlink()
+    log.write_text(
+        history
+        + record(
+            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:false"
+        ),
+        encoding="utf8",
+    )
+    with pytest.raises(ValueError):
+        await ctrl.refresh()
+    assert game.info.path == new and game.devices["client"].uid == uid
+
+
+def test_offline_volume_or_missing_metadata_never_adopts_residual(
+    registered, tmp_path, monkeypatch
+):
+    entry, log = registered
+    original = tmp_path / "新盘/Endfield.exe"
+    stale = touch(entry.parent / "games/stale/Endfield.exe")
+    with pytest.raises(ValueError, match="未确认"):
+        install.current_client(original, entry, "CN")
+    log.write_text(
+        project("endfield", END) + location(END, stale.parent), encoding="utf8"
+    )
+    is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path, "is_dir", lambda p: False if p == Path(original.anchor) else is_dir(p)
+    )
+    with pytest.raises(ValueError, match="磁盘不可用"):
+        install.current_client(original, entry, "CN")
 
 
 async def test_bili_launchers_global_and_platforms_separate(tmp_path, monkeypatch):

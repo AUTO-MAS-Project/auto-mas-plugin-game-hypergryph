@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -235,6 +236,10 @@ def _owner(path: Path) -> Path | None:
     return None
 
 
+class GameUninstalled(ValueError):
+    """启动器确认该游戏已移除，且已保存的客户端确实不存在。"""
+
+
 class Catalog:
     """一次识别使用同一份登记和配置。绑定键为启动器与游戏，不能只按渠道匹配。"""
 
@@ -249,6 +254,7 @@ class Catalog:
                 self.entries[entry] = None if entry in self.entries else "Bilibili"
                 self.bili_games[entry] = "arknights"
         self.paths: dict[tuple[Path | None, str], Path | None] = {}
+        self.removed: dict[tuple[Path, str], Path] = {}
         self._load_profiles()
         steam = LAUNCHERS["Steam"].launch_url.rsplit("/", 1)[-1]
         clients = {p.resolve() for p in steam_clients(steam) if p.is_file()}
@@ -287,7 +293,7 @@ class Catalog:
                 entry = launcher_entry(entry)
             except (OSError, ValueError):
                 continue
-            paths, tap = game_paths(profile, single=channel != "CN")
+            paths, tap, removed = game_paths(profile, single=channel != "CN")
             if tap:
                 channel = "TapTap"
                 self.entries.setdefault(entry, channel)
@@ -301,6 +307,10 @@ class Catalog:
                 if registered == "Bilibili" and game != self.bili_games[entry]:
                     continue
                 key = (entry, game)
+                if game in removed and key not in self.paths:
+                    self.removed[key] = removed[game]
+                else:
+                    self.removed.pop(key, None)
                 if client:
                     try:
                         client = client.resolve()
@@ -310,18 +320,36 @@ class Catalog:
                     client if self.paths.get(key, client) == client else None
                 )
 
-    def configured(self, path: Path, launcher: Path | None, channel: Channel) -> Path:
-        """已导入的实例跟随同一启动器的目录变更，不按残留文件猜测。"""
+    def missing_client(
+        self, path: Path, launcher: Path | None, channel: Channel
+    ) -> Installation:
+        """仅在旧文件消失后定位同款游戏。旧档没有启动器时必须能唯一确定所属安装。"""
+        game = path.stem.lower()
         if launcher is None and channel != "Steam":
             launcher = _owner(path)
             if launcher is None:
-                return path
-        if launcher and self.entries.get(launcher, channel) != channel:
+                matches = [
+                    p
+                    for (p, title), client in self.paths.items()
+                    if p and title == game and client and self.entries.get(p) == channel
+                ]
+                if len(matches) != 1:
+                    raise ValueError("无法唯一确定原游戏的启动器，请检查安装")
+                launcher = matches[0]
+        if launcher and self.entries.get(launcher) != channel:
             raise ValueError("启动器登记渠道已改变，请检查安装")
-        current = self.paths.get((launcher, path.stem.lower()), path)
+        key = launcher, game
+        current = self.paths.get(key)
+        if (
+            launcher
+            and self.removed.get(key) == path.parent
+            and not self._other_registration(launcher, game)
+        ):
+            raise GameUninstalled("启动器已移除此游戏")
+        # 搜索可展示旧版默认目录候选，但不能据此覆盖现有实例。
         if not current:
             raise ValueError("启动器未确认该游戏的安装目录，请检查安装")
-        return current
+        return self.check(current, launcher, channel)
 
     def _other_registration(self, launcher: Path, game: str) -> bool:
         channel = self.entries.get(launcher)
@@ -423,13 +451,21 @@ def installation(
     return target
 
 
-def current_client(path: Path, launcher: Path | None, channel: Channel) -> Path:
-    catalog = Catalog()
-    current = catalog.configured(path, launcher, channel)
-    target = catalog.check(current, launcher, channel)
-    if current != path:
+def current_client(path: Path, launcher: Path | None, channel: Channel) -> Installation:
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        if not path.anchor or not Path(path.anchor).is_dir():
+            raise ValueError("原游戏磁盘不可用，已保留原配置") from None
+        target = Catalog().missing_client(path, launcher, channel)
         target.verify_files()
-    return current
+        return target
+    if not stat.S_ISREG(mode):
+        raise ValueError("游戏客户端路径不是普通文件")
+    if not launcher and channel != "Steam":
+        # 宿主旧档只保留客户端和渠道，首次能确认归属时补齐绑定。
+        return installation(path, None, channel)
+    return Installation(path, launcher, channel)
 
 
 def resolve_installation(raw: str) -> str | None:
