@@ -291,10 +291,10 @@ def _unselected(frame):
     return other
 
 
-@pytest.mark.parametrize("needs_update", [False, True])
+@pytest.mark.parametrize("needs_update", [False, True, "en"])
 def test_manual_update_stops_before_start(cn_install, monkeypatch, needs_update):
     icon, frame = _launcher_page()
-    target = Mock()
+    target = Mock(exe=cn_install.launcher)
     target.wake.return_value = icon
     target.capture.side_effect = [_unselected(frame)] + [frame] * 9
     monkeypatch.setattr(launcher, "locate", lambda p: target)
@@ -303,18 +303,36 @@ def test_manual_update_stops_before_start(cn_install, monkeypatch, needs_update)
         (["更新游戏", "正在下载", "解压中", "安装中", "校验中"] if needs_update else [])
         + ["开始游戏"]
     )
+    if needs_update == "en":
+        labels = iter(["UpdateGame", "Downloading", "Verifying", "Play"])
     button = (1040, 609, 70, 18)
 
     confirm = (650, 430, 70, 20)
 
     def recognize(_, roi):
         if needs_update and target.capture.call_count == 3:
+            if needs_update == "en":
+                return [
+                    ("SystemNotification", confirm),
+                    ("RequiredSpace", confirm),
+                    ("Confirm", confirm),
+                ]
             return [("系统提示", confirm), ("所需空间", confirm), ("确认", confirm)]
         return [(next(labels), button)] if roi == launcher._ACTION else []
 
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", recognize)
     start = Mock()
-    launcher._drive(cn_install, True, start, lambda: None, Event())
+    stages = []
+    launcher._drive(
+        cn_install,
+        True,
+        start,
+        lambda: None,
+        Event(),
+        report=lambda **values: stages.append(values["phase"]),
+    )
+    if needs_update:
+        assert stages[-1] == "verifying" and "downloading" in stages
     assert target.click.call_count == (3 if needs_update else 1)
     assert target.click.call_args_list[0].args[1] == launcher._icon(frame, icon)
     if needs_update:
@@ -370,35 +388,6 @@ def test_launch_matches_icon_and_yellow_button_before_click(
     assert target.click.call_args_list[1].args[0] is frame
 
 
-def provide_pc_launch(monkeypatch, prepare):
-    def get(name):
-        assert name == "maaend.v1.pc_launch"
-        return lambda uid, ticket: prepare
-
-    monkeypatch.setattr(control.Plugin.services, "get", get)
-
-
-async def test_native_launch_uses_validated_channel_once(managed_clients, monkeypatch):
-    state, _, handle = managed_clients
-    entry = handle.control.config.info.launcher_path
-    monkeypatch.setattr(launcher, "drive", AsyncMock())
-    launch = AsyncMock(side_effect=lambda: setattr(state, "identity", (42, 1.0)))
-    provide_pc_launch(monkeypatch, Mock(side_effect=RuntimeError("不支持渠道")))
-    with pytest.raises(RuntimeError, match="不支持渠道"):
-        await handle.open()
-    prepare = Mock(return_value=launch)
-    provide_pc_launch(monkeypatch, prepare)
-    await handle.open()
-    await handle.open()
-    prepare.assert_called_once_with("Bilibili", entry)
-    launch.assert_awaited_once_with()
-    launcher.drive.assert_not_awaited()
-    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: "CN"})
-    with pytest.raises(ValueError, match="登记渠道"):
-        await handle.open()
-    launch.assert_awaited_once()
-
-
 @pytest.fixture
 async def managed_clients(files, monkeypatch):
     from hypergryph_launcher import launcher_window as windows
@@ -424,13 +413,10 @@ async def managed_clients(files, monkeypatch):
         "_write",
         lambda key, name, value: state.settings.__setitem__((key, name), value),
     )
-    proc = NS(
-        search_process=AsyncMock(),
-        is_running=AsyncMock(return_value=True),
-        close=AsyncMock(side_effect=lambda: setattr(state, "identity", None)),
-        clear=AsyncMock(),
+    monkeypatch.setattr(control, "_game_window", lambda *a, **kw: 1)
+    monkeypatch.setattr(
+        control, "_request_close", lambda *_: setattr(state, "identity", None)
     )
-    monkeypatch.setattr(control, "ProcessManager", lambda: proc)
     games = ConfigCollection.build(EndfieldGame)
     await games.activate()
     monkeypatch.setattr(Config, "GameConfig", games)
@@ -481,20 +467,18 @@ async def test_same_region_handoff_before_parent_unsubscribe(
     state, parent, other = managed_clients
     ready = asyncio.Event()
 
-    def prepare(channel, launcher):
-        async def start():
-            if channel == "CN" and first_exit == "not_created":
-                raise FileNotFoundError("go-service")
-            if channel == "CN" and first_exit == "nonzero":
-                raise RuntimeError("预任务失败")
-            state.identity = (42, 100.0)
-            if channel == "CN" and first_exit == "cancel":
-                ready.set()
-                await asyncio.Event().wait()
+    async def drive(target, update_only, start, client):
+        assert not update_only
+        if target.channel == "CN" and first_exit == "not_created":
+            raise FileNotFoundError("Launcher.exe")
+        if target.channel == "CN" and first_exit == "nonzero":
+            raise RuntimeError("启动器失败")
+        start(lambda: setattr(state, "identity", (42, 100.0)))
+        if target.channel == "CN" and first_exit == "cancel":
+            ready.set()
+            await asyncio.Event().wait()
 
-        return start
-
-    provide_pc_launch(monkeypatch, prepare)
+    monkeypatch.setattr(launcher, "drive", drive)
     if first_exit == "cancel":
         task = asyncio.create_task(parent.open())
         await asyncio.wait_for(ready.wait(), timeout=3)
@@ -506,7 +490,7 @@ async def test_same_region_handoff_before_parent_unsubscribe(
             await parent.open()
     elif first_exit == "nonzero":
         monkeypatch.setattr(control, "_LATE_SECONDS", 0)
-        with pytest.raises(RuntimeError, match="预任务失败"):
+        with pytest.raises(RuntimeError, match="启动器失败"):
             await parent.open()
     else:
         await parent.open()
@@ -522,82 +506,49 @@ async def test_same_region_handoff_before_parent_unsubscribe(
     assert all(value is None for value in state.settings.values())
 
 
-async def test_cold_start_aborts_when_other_launcher_appears(
+async def test_platform_and_play_only_prepare_display_once(
     managed_clients, monkeypatch
 ):
-    from hypergryph_launcher import launcher_window as windows
-
-    state, parent, other = managed_clients
-    started, stopped = asyncio.Event(), asyncio.Event()
-
-    def locate(target, *, require_unique_title):
-        assert require_unique_title
-        if started.is_set():
-            raise RuntimeError("另一套安装的同名启动器")
-
-    async def launch():
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.set()
-
-    monkeypatch.setattr(windows, "locate", locate)
-    monkeypatch.setattr(control, "_LATE_SECONDS", 0)
-    prepare = Mock(return_value=launch)
-    provide_pc_launch(monkeypatch, prepare)
-    async with asyncio.timeout(5):
-        task = asyncio.create_task(other.open())
-        await started.wait()
-        with pytest.raises(DeviceSubscribeError):
-            await parent.open()
-        with pytest.raises(RuntimeError, match="同名"):
-            await task
-    prepare.assert_called_once()
-    assert stopped.is_set() and state.identity is None
-    assert all(value is None for value in state.settings.values())
-
-
-@pytest.mark.parametrize("sessions", [(), (1,), (2,), (1, 2)])
-async def test_native_success_without_local_client(
-    managed_clients, monkeypatch, sessions
-):
-    """上游按进程名跨会话跳过启动时，只允许驱动本会话的已绑定安装。"""
     state, parent, _ = managed_clients
-    monkeypatch.setattr(control, "_LATE_SECONDS", 0)
+    apply = Mock(side_effect=display.Display.apply)
     monkeypatch.setattr(
-        control,
-        "win32ts",
-        NS(
-            ProcessIdToSessionId=lambda pid: 1,
-            WTS_CURRENT_SERVER_HANDLE=0,
-            WTSEnumerateProcesses=lambda *args: (
-                [(session, 100 + session, "ENDFIELD.exe", None) for session in sessions]
-                + [(2, 1011, "Launcher.exe", None)]
-            ),
-        ),
+        display.Display, "apply", lambda self, settings: apply(self, settings)
     )
 
-    async def fallback(target, update, start, client):
-        assert not update and target.channel == "CN"
-        assert target.client == parent.control.config.info.path
+    async def drive(target, update_only, start, client):
+        start(lambda: None)
         start(lambda: setattr(state, "identity", (42, 100.0)))
 
-    drive = AsyncMock(side_effect=fallback)
     monkeypatch.setattr(launcher, "drive", drive)
-    launch = AsyncMock()
-    provide_pc_launch(monkeypatch, Mock(return_value=launch))
-    open_game = parent.open()
-    if sessions == (2,):
-        await open_game
-        drive.assert_awaited_once()
-        await parent.close()
-    else:
-        with pytest.raises(RuntimeError, match="当前会话"):
-            await open_game
-        drive.assert_not_awaited()
-    launch.assert_awaited_once()
+    await parent.open()
+    apply.assert_called_once()
+    await parent.close()
     assert all(value is None for value in state.settings.values())
+
+
+async def test_device_update_requires_own_subscription(managed_clients, monkeypatch):
+    state, parent, other = managed_clients
+    update = parent.control.update_game
+    drive = AsyncMock(return_value="updated")
+    monkeypatch.setattr(launcher, "drive", drive)
+    with pytest.raises(DeviceSubscribeError):
+        await update(parent.device_uid, ticket=other.ticket)
+    with pytest.raises(RuntimeError, match="托管正在使用"):
+        await update(parent.device_uid, ticket=TRIGGER_TICKET)
+    state.identity = (123, 1.5)
+    assert await update(parent.device_uid, ticket=parent.ticket) == "running"
+    drive.assert_not_awaited()
+    state.identity = None
+    assert await update(parent.device_uid, ticket=parent.ticket) == "updated"
+    assert drive.await_args.args[:3] == (
+        install.Installation(
+            parent.control.config.info.path,
+            parent.control.config.info.launcher_path,
+            "CN",
+        ),
+        True,
+        None,
+    )
 
 
 async def test_rejected_click_and_external_exit_restore_display(files, monkeypatch):
@@ -656,12 +607,12 @@ async def test_update_only_rejects_running_and_locked_install(files, monkeypatch
     await ctrl.refresh()
     assert game.devices["client"].info.status == DeviceStatus.ONLINE
     with pytest.raises(RuntimeError, match="请先关闭"):
-        await ctrl.maintenance("update_game")
+        await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
     monkeypatch.setattr(control, "identify", lambda _: None)
     with control.acquire(path), pytest.raises(DeviceSubscribeError):
-        await ctrl.maintenance("update_game")
+        await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
     drive.assert_not_awaited()
-    await ctrl.maintenance("update_game")
+    await ctrl.update_game(uid, ticket=TRIGGER_TICKET)
     assert drive.await_args.args[1] is True and game.devices["client"].uid == uid
 
 
@@ -676,7 +627,8 @@ async def test_update_recovers_launcher_and_keeps_result_for_legacy_install(
     assert game.info.launcher_path is None
     monkeypatch.setattr(control, "identify", lambda _: None)
     monkeypatch.setattr(launcher, "drive", AsyncMock(return_value="ready"))
-    snapshot = await ctrl.maintenance("update_game")
+    await ctrl.update_game(game.devices["client"].uid, ticket=TRIGGER_TICKET)
+    snapshot = ctrl.maintenance_snapshot
     assert game.info.launcher_path == entry
     assert snapshot["update"]["result"] == "ready"
 
@@ -746,48 +698,6 @@ def test_refuse_unsafe_or_stalled_update(cn_install, monkeypatch, issue):
     start.assert_not_called()
 
 
-async def test_launcher_maintenance_without_games_never_clicks_game(files, monkeypatch):
-    entry, _, _ = files
-    game = EndfieldGame.build(payload={"info": {"launcher_path": str(entry)}})
-    await game.activate()
-    ctrl = GameManager.create_control(
-        config=game, control_class=control.EndfieldControl
-    )
-    assert await ctrl.maintenance("status") == {}
-    _, frame = _launcher_page()
-    old, new = Mock(), Mock()
-    for version, window in (("1.2.0", old), ("1.3.0", new)):
-        window.exe = entry.parent / version / "Games.exe"
-        window.capture.return_value = frame
-        window.wake.return_value = None
-    monkeypatch.setattr(launcher, "locate", lambda _: new if old.click.called else old)
-    monkeypatch.setattr(launcher, "_pause", lambda *_: None)
-    patch = (680, 429, 40, 24)
-
-    def ocr(_, roi):
-        if not old.click.called:
-            return [("启动器版本更新", patch), ("更新", patch)]
-        return [("更新游戏", (1040, 609, 70, 18))] if roi == launcher._ACTION else []
-
-    monkeypatch.setattr(launcher._tool_ocr, "ocr_image", ocr)
-    await game.check_update()
-    check = await ctrl.maintenance("status")
-    assert check["update"]["updateAvailable"] is True
-    assert check["update"]["launcherVersion"] == "1.2.0"
-    assert game.compute_tag().text.endswith(".available")
-    old.click.assert_not_called()
-    await game.update_launcher()
-    old.click.assert_called_once()
-    assert old.click.call_args.args[1] == patch
-    assert game._get_maintenance()["update"]["launcherVersion"] == "1.3.0"
-    assert game._get_maintenance()["update"]["result"] == "updated"
-    assert check["update"]["updateAvailable"] is True
-    await game.check_update()
-    assert game._get_maintenance()["update"]["result"] == "no_prompt"
-    assert not game.devices
-    new.click.assert_not_called()
-
-
 async def test_maintenance_progress_and_cancel_release_launcher(files, monkeypatch):
     entry, _, path = files
     game = EndfieldGame.build(
@@ -803,18 +713,18 @@ async def test_maintenance_progress_and_cancel_release_launcher(files, monkeypat
 
     async def drive(target, update_only, start, client, *, report):
         assert target.client == path and update_only and start is None
-        report({"phase": "正在下载", "percent": "45%"})
+        report({"phase": "downloading", "percent": "45%"})
         started.set()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(launcher, "drive", drive)
-    task = asyncio.create_task(game.update_game())
+    task = asyncio.create_task(game.devices["client"].update_game())
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
         assert game.compute_tag().text == "45%"
-        assert (await ctrl.maintenance("status"))["progress"]["percent"] == "45%"
+        assert ctrl.maintenance_snapshot["progress"]["percent"] == "45%"
         with pytest.raises(RuntimeError, match="正在使用"):
-            await game.update_launcher()
+            await game.devices["client"].update_game()
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -832,7 +742,8 @@ def test_rebind_after_launcher_update(cn_install, monkeypatch):
         target.wake.return_value = icon
         target.capture.return_value = frame
     new.capture.side_effect = [_unselected(frame), frame]
-    windows = iter([old, old, None, new, new])
+    old.capture.side_effect = [frame, TimeoutError("旧窗口正在退出")]
+    windows = iter([old, old, old, None, new, new])
     monkeypatch.setattr(launcher, "locate", lambda _: next(windows))
     monkeypatch.setattr(launcher, "_pause", lambda *args: None)
     patch = (680, 429, 40, 24)
@@ -845,6 +756,7 @@ def test_rebind_after_launcher_update(cn_install, monkeypatch):
     monkeypatch.setattr(launcher._tool_ocr, "ocr_image", ocr)
     start = Mock()
     launcher._drive(cn_install, True, start, lambda: None, Event())
+    old.capture.assert_called_once()
     old.click.assert_called_once()
     assert old.click.call_args.args[1] == patch
     new.wake.assert_called_once()
@@ -853,22 +765,34 @@ def test_rebind_after_launcher_update(cn_install, monkeypatch):
     start.assert_not_called()
 
 
-def test_capture_hung_launcher_aborts(monkeypatch):
-    import subprocess
+def test_mfw_click_bound_to_rechecked_window(cn_install, monkeypatch):
+    import numpy as np
+    from maa import controller as sdk
 
     from hypergryph_launcher import launcher_window as windows
 
-    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
-    run = Mock(side_effect=subprocess.TimeoutExpired("capture", 3))
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(TimeoutError, match="截图超时"):
-        windows._capture(1, 27, 640, 400)
-    assert run.call_args.kwargs["timeout"] == 3
-    assert run.call_args.args[0][-4:] == ["1", "27", "640", "400"]
-    run.side_effect = None
-    run.return_value = NS(returncode=0, stdout=b"short")
-    with pytest.raises(RuntimeError, match="无法读取"):
-        windows._capture(1, 27, 640, 400)
+    target = windows.Target(17, 42, cn_install.launcher, cn_install)
+
+    # 同一 FramePool 即使在窗口重绘后也可能持续返回第一次截图。
+    first, confirmed, changed = Mock(), Mock(), Mock()
+    first.cached_image = confirmed.cached_image = np.zeros(
+        (1080, 1920, 3), dtype=np.uint8
+    )
+    changed.cached_image = np.full_like(first.cached_image, 255)
+    monkeypatch.setattr(
+        sdk, "Win32Controller", Mock(side_effect=[first, confirmed, changed])
+    )
+    monkeypatch.setattr(windows, "locate", lambda _: target)
+    monkeypatch.setattr(
+        windows, "win32gui", NS(IsIconic=lambda _: False), raising=False
+    )
+    frame = target.capture()
+    target.click(frame, (1000, 600, 120, 60), Event())
+    first.post_click.assert_not_called()
+    confirmed.post_click.assert_called_once_with(1590, 945)
+    with pytest.raises(RuntimeError, match="目标已改变"):
+        target.click(frame, (1000, 600, 120, 60), Event())
+    changed.post_click.assert_not_called()
 
 
 def test_selection_waits_for_border_without_clicking_again(cn_install, monkeypatch):
@@ -962,18 +886,11 @@ async def test_close_waits_for_exit_without_closing_successor(
     device = game.devices["client"]
     original = (42, 100)
     # 窗口先消失，原进程还在退出。即使 PID 被复用，也不能接管新进程。
-    proc = NS(
-        search_process=AsyncMock(),
-        is_running=AsyncMock(return_value=True),
-        close=AsyncMock(),
-        clear=AsyncMock(),
-    )
-    monkeypatch.setattr(control, "ProcessManager", lambda: proc)
+    close = Mock()
+    monkeypatch.setattr(control, "_request_close", close)
     after_close = iter((original, successor))
     monkeypatch.setattr(
-        control,
-        "identify",
-        lambda _: next(after_close) if proc.close.await_count else original,
+        control, "identify", lambda _: next(after_close) if close.called else original
     )
     if successor:
         with pytest.raises(RuntimeError, match="进程已经改变"):
@@ -982,8 +899,7 @@ async def test_close_waits_for_exit_without_closing_successor(
     else:
         await ctrl.close(device.uid, ticket=TRIGGER_TICKET)
         assert device.info.status == DeviceStatus.OFFLINE
-    proc.close.assert_awaited_once()
-    proc.clear.assert_awaited_once()
+    close.assert_called_once_with(path, original)
     assert not ctrl.busy
 
 
@@ -1048,8 +964,6 @@ def test_channel_window_must_match_installation_and_title(files, monkeypatch):
     for channel, hwnd in [("Bilibili", 2), ("TapTap", 2), ("Global", 4), ("CN", 3)]:
         assert windows.locate(install.Installation(path, entry, channel)).hwnd == hwnd
     assert windows.locate(install.Installation(path, entry, "Epic")) is None
-    with pytest.raises(RuntimeError, match="同名"):
-        windows.check_external_launch(install.Installation(path, entry, "Bilibili"))
 
 
 @pytest.mark.parametrize("channel", ["TapTap", "Epic"])
@@ -1088,12 +1002,12 @@ def test_platform_launch_never_executes_the_launcher_directly(
     opened = []
     monkeypatch.setattr(launcher.os, "startfile", opened.append, raising=False)
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda argv: opened.append(argv))
-    monkeypatch.setattr(launcher, "locate", lambda _: pytest.fail("客户端已出现"))
+    monkeypatch.setattr(launcher, "locate", lambda _: None)
     started = Mock(side_effect=lambda open_game: open_game())
     launcher._drive(target, False, started, lambda: bool(opened), Event())
+    started.assert_called_once()
     if channel == "Steam":
         assert opened == ["steam://rungameid/4732690"]
-        started.assert_called_once()
         with pytest.raises(RuntimeError, match="Steam"):
             launcher._drive(target, True, started, lambda: False, Event())
         assert len(opened) == 1

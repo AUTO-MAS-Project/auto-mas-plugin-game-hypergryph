@@ -13,6 +13,7 @@ def isolated_profiles(tmp_path, monkeypatch):
     for name in ("USERPROFILE", "PROGRAMDATA", "LOCALAPPDATA"):
         monkeypatch.setenv(name, str(tmp_path))
     monkeypatch.setattr(platforms, "_steam_roots", lambda: ())
+    monkeypatch.setattr(platforms, "_epic_data", lambda: None)
     monkeypatch.setattr(
         installation,
         "winreg",

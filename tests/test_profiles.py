@@ -200,20 +200,17 @@ async def test_one_launcher_tracks_devices_independently(
     assert game.devices[other].info.status == control.DeviceStatus.OFFLINE
     drive = AsyncMock(return_value="ready")
     monkeypatch.setattr(launcher, "drive", drive)
-    await game.update_arknights()
+    await game.devices["arknights"].update_game()
     assert drive.await_args.args[0].client == ark and drive.await_args.args[1] is True
-    assert ctrl.maintenance_snapshot["update"]["action"] == "update_arknights"
+    assert ctrl.maintenance_snapshot["update"]["device"] == "arknights"
 
     _, ticket = await GameManager.subscribe(uid, subscriber_id=uuid4())
     try:
         handle = await ctrl.subscribe_device(ticket, device, "终末地")
         second = await ctrl.subscribe_device(ticket, other, "明日方舟")
-        provider = Mock(side_effect=AssertionError("明日方舟不得取得终末地预任务"))
-        monkeypatch.setattr(control.Plugin.services, "get", provider)
         drive.side_effect = RuntimeError("确认走明日方舟启动器")
         with pytest.raises(RuntimeError, match="确认走明日方舟启动器"):
             await second.open()
-        provider.assert_not_called()
         await second.release()
         assert ctrl.device_usage(device) == "终末地"
         assert ctrl.device_usage(other) is None
@@ -281,7 +278,7 @@ async def test_clear_both_paths_and_resolve_by_launcher_without_rebinding(
     assert game.info.path is None and game.info.arknights_path is None
     drive = AsyncMock(return_value="ready")
     monkeypatch.setattr(launcher, "drive", drive)
-    await game.update_arknights()
+    await game.devices["arknights"].update_game()
     assert drive.await_args.args[0].client == game.info.arknights_path == ark
     assert game.info.path is None
     _, ticket = await GameManager.subscribe(uid, subscriber_id=uuid4())
@@ -493,7 +490,7 @@ async def test_missing_client_repaired_in_place_and_persisted(
         elif action == "update":
             drive = AsyncMock(return_value="ready")
             monkeypatch.setattr(launcher, "drive", drive)
-            await ctrl.maintenance("update_game")
+            await ctrl.update_game(device, ticket=TRIGGER_TICKET)
             assert drive.await_args.args[0].client == new
         else:
             reserved, ticket = await GameManager.reserve_remote_client(
@@ -743,25 +740,51 @@ async def test_arknights_never_uses_endfield_settings_or_launch(
         lambda *a, **k: [(None, {"name": "Endfield.exe"})],
     )
     assert control.identify(ark) is None
-    provider = Mock(side_effect=AssertionError("明日方舟不得取得终末地预任务"))
-    monkeypatch.setattr(control.Plugin.services, "get", provider)
     drive = AsyncMock(side_effect=RuntimeError("确认走明日方舟启动器"))
     monkeypatch.setattr(launcher, "drive", drive)
     with pytest.raises(RuntimeError, match="确认走明日方舟启动器"):
         await ctrl.open(game.devices["arknights"].uid, ticket=TRIGGER_TICKET)
     assert drive.await_args.args[0].client == ark
-    provider.assert_not_called()
 
 
 def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
+    monkeypatch.setattr(platforms, "_epic_data", lambda: tmp_path)
     epic = touch(tmp_path / "Epic/EpicGamesLauncher/Data/Manifests/a.item")
     root = tmp_path / "Other/Launcher"
     epic.write_text(
         json.dumps({"AppName": "endfield", "InstallLocation": str(root)}),
         encoding="utf8",
     )
-    assert list(platforms.epic_launchers("endfield")) == [root / "Launcher.exe"]
-    assert not list(platforms.epic_launchers("another"))
+
+    def launchers(name):
+        return list(platforms.epic_launchers("namespace", "item", name))
+
+    assert launchers("endfield") == [root / "Launcher.exe"]
+    assert not launchers("another")
+    manifest = tmp_path / "installations.jsonl"
+    latest = tmp_path / "Epic library"
+    entry = {
+        "installationId": "game",
+        "platform": "Windows",
+        "complete": True,
+        "namespace": "namespace",
+        "itemId": "item",
+        "artifactId": "endfield",
+        "launchExecutable": "not-used.exe",
+        "dir": str(latest),
+    }
+    rows = [
+        {"version": 1, "entries": 0},
+        dict(entry, dir=str(tmp_path / "old")),
+        entry,
+        dict(entry, installationId="removed"),
+        dict(entry, installationId="removed", complete=False),
+        dict(entry, installationId="other", itemId="other"),
+        dict(entry, installationId="partial", complete="false"),
+    ]
+    manifest.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf8")
+    assert launchers("endfield") == [latest / "Launcher.exe", root / "Launcher.exe"]
+    assert not list(platforms.epic_launchers("other", "item", "missing"))
     library = tmp_path / "Custom library"
     vdf = touch(tmp_path / "steamapps/libraryfolders.vdf")
     vdf.write_text('"1" { "path" ' + json.dumps(str(library)) + " }", encoding="utf8")

@@ -11,15 +11,16 @@
         if (!update) return null
 
         const state = update.result ?? update.state
-        const colors = { running: 'processing', available: 'warning', failed: 'error', cancelled: 'default' }
+        const status = state === 'running' ? progress?.phase ?? state : state
+        const colors = { running: 'processing', failed: 'error', cancelled: 'default' }
         const percent = Number.parseFloat(progress?.percent)
-        const label = panel.t(`action.${update.action}.label`)
+        const label = panel.t(`panel.maintenance.${update.device}`)
         return h('div', { role: 'status' }, [
           h(Space, { wrap: true }, {
             default: () => [
               label,
               h(Tag, { color: colors[state] ?? 'success' }, {
-                default: () => panel.t(`panel.maintenance.${state}`),
+                default: () => panel.t(`panel.maintenance.${status}`),
               }),
               update.launcherVersion ? `v${update.launcherVersion}` : null,
             ],

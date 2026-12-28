@@ -19,7 +19,51 @@ def _manifest(file: Path) -> str:
         return stream.read(2 << 20).decode("utf-8-sig")
 
 
-def epic_launchers(app_name: str):
+def _epic_data():
+    if sys.platform == "win32":
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, r"Software\Epic Games\EpicGamesLauncher"
+            ) as key:
+                return local_path(str(winreg.QueryValueEx(key, "AppDataPath")[0]))
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _epic_entries(file: Path):
+    # Epic 新版按安装 ID 追加状态。只在读到文件末尾后采用最后的记录。
+    # 格式样本 https://github.com/PhilipK/BoilR/issues/641#issuecomment-6917232564
+    latest = {}
+    try:
+        with file.open("rb") as stream:
+            while line := stream.readline(2 << 20):
+                if len(line) == 2 << 20:
+                    return
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if isinstance(entry, dict):
+                    key = entry.get("installationId")
+                    if isinstance(key, str) and key:
+                        latest[key] = entry
+    except (OSError, ValueError, RecursionError):
+        return
+    yield from latest.values()
+
+
+def epic_launchers(namespace: str, item_id: str, app_name: str):
+    if data := _epic_data():
+        for entry in _epic_entries(data / "installations.jsonl"):
+            if (
+                entry.get("platform") == "Windows"
+                and entry.get("namespace") == namespace
+                and entry.get("itemId") == item_id
+                and entry.get("artifactId") == app_name
+                and entry.get("complete") is True
+                and (root := local_path(str(entry.get("dir", ""))))
+            ):
+                yield root / "Launcher.exe"
     base = os.environ.get("PROGRAMDATA")
     if not base:
         return
@@ -30,6 +74,8 @@ def epic_launchers(app_name: str):
             if (
                 not isinstance(item, dict)
                 or item.get("AppName") != app_name
+                or item.get("CatalogNamespace", namespace) != namespace
+                or item.get("CatalogItemId", item_id) != item_id
                 or item.get("bIsIncompleteInstall")
             ):
                 continue

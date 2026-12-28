@@ -20,7 +20,6 @@ async def check_added_game(_sender, event):
 
 
 class Plugin(GameAdapterPlugin):
-    wants = ("maaend.v1.pc_launch",)
     game_type_key = GAME_TYPE_KEY
     decl = GameTypeDecl(
         game_class=EndfieldGame,

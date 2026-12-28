@@ -190,8 +190,8 @@ def registered_launchers() -> dict[Path, Channel | None]:
         for entry in dict.fromkeys(_find_launchers(info)):
             # 冲突项不能按任意一个渠道导入，也不能让它影响其他独立安装。
             result[entry] = None if entry in result else channel
-    app_name = LAUNCHERS["Epic"].launch_url.split("?")[0].split("%3A")[-1]
-    for path in epic_launchers(app_name):
+    epic = LAUNCHERS["Epic"].launch_url.split("?")[0].rsplit("/", 1)[-1]
+    for path in epic_launchers(*epic.split("%3A")):
         try:
             entry = launcher_entry(path)
             result[entry] = (

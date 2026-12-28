@@ -14,6 +14,7 @@ authors = [{ name = "AUTO-MAS Team" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:hypergryph_launcher"]
 dependencies = [
   "auto-mas-core>=5.10.0b4,<5.11",
+  "maafw>=5.12,<6.0",
   "numpy",
   "opencv-python",
   "pillow",

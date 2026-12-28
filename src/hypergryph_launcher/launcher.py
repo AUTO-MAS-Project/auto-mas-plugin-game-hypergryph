@@ -49,30 +49,26 @@ from auto_mas_core.host import tools_ocr as _tool_ocr
 from auto_mas_core.utils import get_logger
 from PIL import Image
 
-from .installation import Installation, LauncherInstallation
+from .installation import Installation
 from .launcher_window import locate, selected_game
 
 logger = get_logger("鹰角启动器")
 
 _ACTION = (960, 520, 1280, 720)
-_INSTALL_PHASES = (
-    "正在下载",
-    "正在下載",
-    "下载中",
-    "下載中",
-    "暂停下载",
-    "暫停下載",
-    "解压中",
-    "解壓中",
-    "安装中",
-    "安裝中",
-    "校验中",
-    "校驗中",
-    "downloading",
-    "unpacking",
-    "installing",
-    "verifying",
-)
+_INSTALL_PHASES = {
+    "downloading": (
+        "正在下载",
+        "正在下載",
+        "下载中",
+        "下載中",
+        "暂停下载",
+        "暫停下載",
+        "downloading",
+    ),
+    "unpacking": ("解压中", "解壓中", "unpacking"),
+    "installing": ("安装中", "安裝中", "installing"),
+    "verifying": ("校验中", "校驗中", "verifying"),
+}
 _PROGRESS = re.compile(r"\d+(?:\.\d+)?\s*(?:%|[KMGT]B)(?!\s*/\s*s)", re.IGNORECASE)
 
 
@@ -110,9 +106,19 @@ def _yellow(frame):
     return None
 
 
+def _label(text):
+    # 宿主 OCR 会移除空白。英文文案与识别结果应用同一规则。
+    return "".join(text.split()).casefold()
+
+
+def _contains(items, *terms):
+    return any(_label(term) in _label(text) for text, _ in items for term in terms)
+
+
 def _text(items, *labels, within=None):
+    normalized = {_label(label) for label in labels}
     for text, box in items:
-        if text.strip().casefold() not in labels:
+        if _label(text) not in normalized:
             continue
         if within is None:
             return box
@@ -131,7 +137,15 @@ def _started(items):
 
 def _progress(items):
     text = " ".join(label for label, _ in items)
-    phase = next((s for s in _INSTALL_PHASES if s in text.casefold()), None)
+    folded = text.casefold()
+    phase = next(
+        (
+            name
+            for name, labels in _INSTALL_PHASES.items()
+            if any(label in folded for label in labels)
+        ),
+        None,
+    )
     return phase, tuple(_PROGRESS.findall(text))
 
 
@@ -139,57 +153,18 @@ def _open_platform(install: Installation):
     url = install.profile.launch_url
     if install.channel == "Epic":
         # Epic 的 WebView2 需要桌面用户权限。交给 Explorer，避免继承 MAS 的提权。
-        try:
-            subprocess.Popen(
-                [str(Path(os.environ["SystemRoot"]) / "explorer.exe"), url]
-            )
-            return
-        except OSError:
-            logger.warning("无法通过桌面外壳打开 Epic，改用系统协议处理程序")
+        subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "explorer.exe"), url])
+        return
     os.startfile(url)
 
 
-def _launcher_home(frame):
-    """只用已知的主界面状态确认没有更新提示，未知弹窗、黑屏和空白帧都不能算成功。"""
-    actions = _tool_ocr.ocr_image(frame, _ACTION)
-    button = _yellow(frame)
-    return (
-        _started(actions)
-        or _progress(actions)[0]
-        or (
-            button
-            and _text(
-                actions,
-                "开始游戏",
-                "開始遊戲",
-                "play",
-                "更新游戏",
-                "更新遊戲",
-                "update game",
-                "下载游戏",
-                "下載遊戲",
-                "获取游戏",
-                "獲取遊戲",
-                "安装游戏",
-                "安裝遊戲",
-                "download",
-                "get game",
-                "install",
-                "update",
-                within=button,
-            )
-        )
-    )
-
-
 def _drive(
-    install: Installation | LauncherInstallation,
+    install: Installation,
     update_only,
     start,
     client,
     stop,
     *,
-    check_only=False,
     report=None,
 ):
     target = None
@@ -202,9 +177,7 @@ def _drive(
     selected = progress = None
     last_progress = started
     phase = "打开启动器"
-    launcher_only = isinstance(install, LauncherInstallation)
-    game = "明日方舟" if not launcher_only and install.game == "arknights" else "终末地"
-    home_seen = False
+    game = "明日方舟" if install.game == "arknights" else "终末地"
     try:
         _pause(0, stop)
         path = install.launcher
@@ -215,17 +188,23 @@ def _drive(
             if not client():
                 start(partial(_open_platform, install))
             return
-        if not launcher_only and not update_only and install.profile.launch_url:
-            _open_platform(install)
-        elif not locate(install):
-            # 平台链接可能连带唤起游戏，维护时只复用平台已打开的启动器。
-            if install.channel in ("TapTap", "Epic"):
-                raise RuntimeError(f"请从 {install.channel} 打开启动器后再检查更新")
+        if not locate(install):
             _pause(0, stop)
-            subprocess.Popen([str(path)], cwd=path.parent)
+            if install.profile.launch_url:
+                # 平台协议存在自动进游戏的风险。只更新时必须有已确认的专用窗口。
+                if update_only:
+                    raise RuntimeError(
+                        f"{install.channel} 专用启动器已关闭，无法安全更新"
+                    )
+                # 平台可能自动进入游戏。发出协议前也要应用显示设置，取消时等待迟到进程。
+                if client():
+                    return
+                start(partial(_open_platform, install))
+            else:
+                subprocess.Popen([str(path)], cwd=path.parent)
         while time.monotonic() < deadline:
             _pause(0, stop)
-            if not launcher_only and client():
+            if client():
                 if update_only:
                     raise RuntimeError("游戏正在运行，不能单独更新")
                 return
@@ -236,6 +215,10 @@ def _drive(
                 target = frame = None
                 _pause(1, stop)
                 continue
+            if window == patch_target:
+                # 旧窗口已开始退出，MFW 可能无法再截图。只等待新窗口。
+                _pause(1, stop)
+                continue
             if window != target:
                 if launched:
                     _pause(1, stop)
@@ -243,7 +226,6 @@ def _drive(
                 target = window
                 frame = selected = None
                 icon = target.wake(lambda t: _pause(t, stop))
-                home_seen = False
                 if report:
                     version = target.exe.parent.name
                     report(
@@ -253,7 +235,7 @@ def _drive(
                         else None,
                     )
                 if not updating:
-                    phase = "检查启动器" if launcher_only else f"确认{game}"
+                    phase = f"确认{game}"
                     deadline = min(deadline, time.monotonic() + 120)
             try:
                 frame = target.capture()
@@ -296,30 +278,22 @@ def _drive(
                 continue
 
             notices = _tool_ocr.ocr_image(frame, (320, 170, 960, 530))
-            if any(
-                keyword in text.casefold()
-                for text, _ in notices
-                for keyword in (
-                    "用户协议",
-                    "隐私政策",
-                    "使用者協議",
-                    "用戶協議",
-                    "隱私政策",
-                    "user agreement",
-                    "privacy policy",
-                )
+            if _contains(
+                notices,
+                "用户协议",
+                "隐私政策",
+                "使用者協議",
+                "用戶協議",
+                "隱私政策",
+                "user agreement",
+                "privacy policy",
             ):
                 raise RuntimeError("启动器协议需要人工确认")
-            if target == patch_target:
-                # 自更新已提交，旧窗口退出前不再操作它。
-                _pause(1, stop)
-                continue
             if _text(
                 notices,
                 "系统提示",
                 "系統提示",
                 "system notification",
-                "systemnotification",
                 "启动器版本更新",
                 "启动器更新",
                 "啟動器版本更新",
@@ -339,8 +313,6 @@ def _drive(
                         for t, _ in notices
                     )
                 ):
-                    if check_only:
-                        return "available"
                     if report:
                         report(phase="patching")
                     target.click(frame, update, stop)
@@ -350,18 +322,16 @@ def _drive(
                 elif (
                     awaiting_confirmation
                     and confirm
-                    and any(
-                        term in t.casefold()
-                        for t, _ in notices
-                        for term in (
-                            "所需空间",
-                            "剩余空间",
-                            "所需空間",
-                            "剩餘空間",
-                            "required space",
-                            "available space",
-                            "space required",
-                        )
+                    and not _contains(notices, "不足", "insufficient", "not enough")
+                    and _contains(
+                        notices,
+                        "所需空间",
+                        "剩余空间",
+                        "所需空間",
+                        "剩餘空間",
+                        "required space",
+                        "available space",
+                        "space required",
                     )
                 ):
                     target.click(frame, confirm, stop)
@@ -371,14 +341,6 @@ def _drive(
                 _pause(1, stop)
                 continue
 
-            if launcher_only:
-                # 只检查启动器自己的提示，不选择游戏、不确认游戏补丁、不点击开始。
-                visible = bool(_launcher_home(frame))
-                if home_seen and visible:
-                    return "updated" if patch_target else "no_prompt"
-                home_seen = visible
-                _pause(1, stop)
-                continue
             tab = _icon(frame, icon)
             if not tab:
                 if selected and not updating:
@@ -412,6 +374,8 @@ def _drive(
                 button := _text(actions, "开始游戏", "開始遊戲", "play", within=yellow)
             ):
                 if update_only:
+                    if client():
+                        raise RuntimeError("更新期间游戏已启动")
                     logger.info("游戏更新完成" if updating else "游戏已是最新版本")
                     return "updated" if updating else "ready"
                 _pause(0, stop)
@@ -454,13 +418,13 @@ def _drive(
                     if progress != current:
                         last_progress = now
                         progress = current
-                        phase = current[0]
+                        phase = "更新游戏"
                         if report:
                             percent = next(
                                 (value for value in current[1] if value.endswith("%")),
                                 None,
                             )
-                            report(phase=phase, percent=percent)
+                            report(phase=current[0], percent=percent)
             _pause(1, stop)
         raise TimeoutError(f"{phase}超时，请检查 {install.channel} 启动器")
     except _LaunchCancelled:
@@ -481,12 +445,11 @@ def _drive(
 
 
 async def drive(
-    install: Installation | LauncherInstallation,
+    install: Installation,
     update_only,
     start,
     client,
     *,
-    check_only=False,
     report=None,
 ):
     stop = Event()
@@ -498,8 +461,6 @@ async def drive(
             loop.call_soon_threadsafe(report, values)
 
         options["report"] = emit
-    if check_only:
-        options["check_only"] = True
     job = asyncio.create_task(
         asyncio.to_thread(_drive, install, update_only, start, client, stop, **options)
     )

@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from auto_mas_core import (
     STANDARD_BLOCKED_DIRS,
+    TRIGGER_TICKET,
     DualKeyCollection,
     ExecutablePath,
     GameDeviceEntry,
@@ -19,6 +20,7 @@ from auto_mas_core import (
     collection,
     config_manager,
     path_policy,
+    trigger,
     trigger_field,
     ui,
     ui_visibility,
@@ -58,6 +60,32 @@ class EndfieldDevice(GameDeviceEntry):
         )
 
     info: Info = Field(default_factory=Info)  # pyright: ignore[reportIncompatibleVariableOverride]
+
+    class Action(GameDeviceEntry.Action):
+        # 自更新、长补丁和就绪检查各有自己的超时，不能被普通操作的 15 分钟上限截断。
+        open: Trigger = trigger(timeout=9000, description="启动")
+        update_game: Trigger = trigger(timeout=8400, description="更新游戏")
+
+    action: Annotated[Action, ui(visibility=lambda entry: entry._vis_actions())] = (
+        Field(default_factory=Action)
+    )
+
+    @ui_visibility("action.update_game")
+    def _update_visibility(self) -> UiVisibility:
+        game = self._game
+        if (
+            not game
+            or game._game_control is None
+            or not self._control.can_update_game(self.uid)
+        ):
+            return UiVisibility.HIDE
+        if self._control.device_usage(self.uid) is not None:
+            return UiVisibility.DISABLE
+        return self._vis_actions()
+
+    @trigger_field("action.update_game")
+    async def update_game(self) -> None:
+        await self._control.update_game(self.uid, ticket=TRIGGER_TICKET)
 
     @virtual_field("ui.recovery_pending")
     def _get_recovery_pending(self) -> bool:
@@ -103,16 +131,7 @@ class EndfieldGame(GameEntry):
                 return None
             return launcher_entry(Path(path))
 
-    class Action(GameEntry.Action):
-        check_update: Trigger = Field(default=None, description="检查启动器更新")
-        update: Trigger = Field(default=None, description="更新启动器")
-        update_game: Trigger = Field(default=None, description="只更新终末地")
-        update_arknights: Trigger = Field(default=None, description="只更新明日方舟")
-
     info: Info = Field(default_factory=Info)
-    action: Annotated[Action, ui(visibility=lambda entry: entry._vis_actions())] = (
-        Field(default_factory=Action)
-    )
     devices: DualKeyCollection[EndfieldDevice] = collection(
         EndfieldDevice, collection_type=DualKeyCollection
     )
@@ -196,51 +215,12 @@ class EndfieldGame(GameEntry):
         key = update.get("result") or state
         color = {
             "running": "blue",
-            "available": "orange",
             "failed": "red",
             "cancelled": "gray",
         }.get(key, "green")
         return TagItem(
             text=f"plugins.hypergryph_launcher.panel.maintenance.{key}", color=color
         )
-
-    @ui_visibility("action.check_update")
-    def _launcher_visibility(self) -> UiVisibility:
-        if not self.info.launcher_path or self.info.channel == "Steam":
-            return UiVisibility.HIDE
-        return self._vis_actions()
-
-    @ui_visibility("action.update")
-    def _launcher_update_visibility(self) -> UiVisibility:
-        return self._launcher_visibility()
-
-    @trigger_field("action.check_update")
-    async def check_update(self) -> None:
-        await self._control.maintenance("check_update")
-
-    @trigger_field("action.update")
-    async def update_launcher(self) -> None:
-        await self._control.maintenance("update")
-
-    @ui_visibility("action.update_game")
-    def _update_visibility(self) -> UiVisibility:
-        return (
-            UiVisibility.HIDE
-            if self.info.channel == "Steam" or "client" not in self.devices
-            else self._vis_actions()
-        )
-
-    @trigger_field("action.update_game")
-    async def update_game(self) -> None:
-        await self._control.maintenance("update_game")
-
-    @ui_visibility("action.update_arknights")
-    def _arknights_update_visibility(self) -> UiVisibility:
-        return self._vis_actions() if "arknights" in self.devices else UiVisibility.HIDE
-
-    @trigger_field("action.update_arknights")
-    async def update_arknights(self) -> None:
-        await self._control.maintenance("update_arknights")
 
 
 @EndfieldGame.connect(phase="runtime", group="info")
