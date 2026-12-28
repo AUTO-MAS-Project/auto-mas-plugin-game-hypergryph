@@ -1,20 +1,22 @@
 <!-- auto-mas:i18n
-{"display_name_i18n": {"zh_CN": "鹰角启动器", "zh_TW": "鷹角啟動器", "en": "Hypergryph Launcher", "de_DE": "Hypergryph Launcher", "ja": "Hypergryph ランチャー", "sv_SE": "Hypergryph Launcher"}, "description_i18n": {"zh_CN": "按发行渠道管理终末地的启动、更新与关闭。", "zh_TW": "依發行管道管理終末地的啟動、更新與關閉。", "en": "Manage startup, updates and shutdown for different Endfield distributions.", "de_DE": "Start, Updates und Beenden für verschiedene Endfield-Versionen verwalten.", "ja": "配信元ごとにエンドフィールドの起動、更新、終了を管理します。", "sv_SE": "Hantera start, uppdateringar och avstängning av olika utgåvor av Endfield."}, "tags_i18n": {"zh_CN": ["游戏适配"], "zh_TW": ["遊戲適配"], "en": ["Game adapter"], "de_DE": ["Spieladapter"], "ja": ["ゲームアダプター"], "sv_SE": ["Speladapter"]}}
+{"display_name_i18n": {"zh_CN": "鹰角启动器", "zh_TW": "鷹角啟動器", "en": "Hypergryph Launcher", "de_DE": "Hypergryph Launcher", "ja": "Hypergryph ランチャー", "sv_SE": "Hypergryph Launcher"}, "description_i18n": {"zh_CN": "按发行渠道识别明日方舟和终末地的安装目录，管理游戏启动、更新与关闭。", "zh_TW": "依發行管道辨識明日方舟和終末地的安裝目錄，管理遊戲啟動、更新與關閉。", "en": "Find Arknights and Endfield installations by distribution and manage game startup, updates and shutdown.", "de_DE": "Installationen von Arknights und Endfield je nach Anbieter finden und Start, Updates und Beenden verwalten.", "ja": "配信元ごとにアークナイツとエンドフィールドのインストール先を検出し、起動、更新、終了を管理します。", "sv_SE": "Hitta installationer av Arknights och Endfield per distributör och hantera start, uppdatering och avslut."}, "tags_i18n": {"zh_CN": ["游戏适配"], "zh_TW": ["遊戲適配"], "en": ["Game adapter"], "de_DE": ["Spieladapter"], "ja": ["ゲームアダプター"], "sv_SE": ["Speladapter"]}}
 -->
 
 # 鹰角启动器游戏适配
 
-在 Windows 的「游戏管理」中，每个《明日方舟：终末地》游戏实例只保存一个发行渠道。多服共存时，请分别添加各自的安装。MaaEnd 托管会沿用所绑定实例的渠道，账号无需再次选择。
+在 Windows 的「游戏管理」中搜索已安装的《明日方舟》和《明日方舟：终末地》。同一启动器中的两款游戏会分别列出。每个实例只保存一个发行渠道，多服共存时请分别导入。MaaEnd 只接受终末地实例，账号无需再次选择渠道。
 
 | 发行渠道 | 添加方式 | 启动方式 |
 | --- | --- | --- |
-| 国服官服、B 服、国际服 | 搜索并导入对应渠道，或手动选择渠道及同一安装中的程序 | 启动或复用该安装的启动器 |
-| TapTap、Epic Games | 手动选择渠道、客户端和对应的启动器 | 由平台链接唤起该安装的启动器 |
-| Steam | 手动选择 Steam 和客户端，启动器留空 | 由 Steam 直接启动游戏，更新也由 Steam 管理 |
+| 国服官服、B 服、国际服 | 搜索对应启动器，或手动选择渠道和程序 | 启动或复用该安装的启动器 |
+| TapTap、Epic Games 终末地 | 先从平台打开启动器，再搜索对应安装 | 由平台链接唤起启动器 |
+| Steam 终末地 | 搜索已登记的 Steam 库，启动器留空 | 由 Steam 直接启动和更新 |
 
-自动搜索先查安装登记，再查启动器协议。手动添加时，客户端选择 `Endfield.exe`，启动器选择 `Launcher.exe`。使用启动器的渠道需要客户端位于该启动器的 `games` 目录内。请先在对应平台完成安装和首次登录。启动器的「只更新游戏」操作在开始游戏前停止。
+自动搜索结合安装登记、协议和启动器在本机 `LocalLow` 下的配置读取与安装目录变更记录（`launcher.log`、`games*.log`）识别游戏。游戏可以放在其他目录或磁盘。移动游戏后，先在启动器中确认新位置，再刷新设备。下次使用时会重新核对目录，已经开始的托管保留原目标。若要更新设置页中保存的路径，请重新选择客户端。
 
-从只记录路径的旧配置升级时，仅自动迁移官服安装。其他渠道请在「游戏管理」中重新添加并绑定。
+尚无可读记录时，普通启动器只在旧版默认目录有唯一候选时自动识别。也可以手动选择 `Arknights.exe` 或 `Endfield.exe`，并指定对应的 `Launcher.exe`。平台版本需要核对启动目标，若无法确认请先通过平台打开一次游戏，再重新搜索。启动器的「只更新游戏」操作在开始游戏前停止。
+
+使用 MaaEnd 时请先更新 MaaEnd 专项插件，旧版无法区分同一启动器下的两款游戏。从只记录路径的旧配置升级时，仅自动迁移官服终末地安装。其他渠道请在「游戏管理」中重新添加并绑定。
 
 仅支持能确认所属安装和窗口的交互式 Windows 会话。首次登录、协议与未知弹窗需要手动处理。操作期间请勿切换游戏、关闭启动器或移动安装目录。显示设置待恢复期间请保留本机用户数据。
 

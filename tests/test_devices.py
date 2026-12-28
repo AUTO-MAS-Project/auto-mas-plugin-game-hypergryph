@@ -981,8 +981,8 @@ def test_platform_launch_never_executes_the_launcher_directly(
     files, monkeypatch, channel
 ):
     entry, _, path = files
-    monkeypatch.setattr(install, "registered_launchers", dict)
-    target = install.installation(path, None if channel == "Steam" else entry, channel)
+    # 安装清单的校验在 test_profiles 中覆盖。此处只验证平台入口的调用方式。
+    target = install.Installation(path, None if channel == "Steam" else entry, channel)
     opened = []
     monkeypatch.setattr(launcher.os, "startfile", opened.append, raising=False)
     monkeypatch.setattr(launcher.subprocess, "Popen", lambda argv: opened.append(argv))

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from auto_mas_core import (
+    STANDARD_BLOCKED_DIRS,
     TRIGGER_TICKET,
     DualKeyCollection,
     ExecutablePath,
@@ -15,6 +16,7 @@ from auto_mas_core import (
     Trigger,
     UiVisibility,
     collection,
+    path_policy,
     trigger_field,
     ui,
     ui_visibility,
@@ -46,14 +48,26 @@ class EndfieldGame(GameEntry):
     class Info(GameEntry.Info):
         type: Annotated[Literal["client"], ui(visibility=UiVisibility.HIDE)] = "client"
         channel: Annotated[Channel, ui(span=24)] = Field(
-            default="CN", description="终末地发行渠道"
+            default="CN", description="发行渠道"
         )
-        path: Annotated[ExecutablePath, ui(span=24)] = Field(
-            default=None, description="终末地客户端"
-        )
+        # 移动客户端后，旧路径即使已消失也要保留游戏标识，供控制器重新识别。
+        path: Annotated[
+            Path | None,
+            path_policy(
+                kind="file", extensions=("exe",), blocked_dirs=STANDARD_BLOCKED_DIRS
+            ),
+            ui(span=24),
+        ] = Field(default=None, description="游戏客户端")
         launcher_path: Annotated[ExecutablePath, ui(span=24)] = Field(
             default=None, description="鹰角启动器"
         )
+
+        @field_validator("path")
+        @classmethod
+        def validate_client(cls, path):
+            if path and path.name.lower() not in ("endfield.exe", "arknights.exe"):
+                raise ValueError("请选择 Endfield.exe 或 Arknights.exe")
+            return path
 
         @field_validator("launcher_path", mode="before")
         @classmethod

@@ -79,7 +79,7 @@ def locate(target: Installation, *, require_unique_title: bool = False):
         nonlocal foreign
         if (
             win32gui.IsWindowVisible(hwnd)
-            and win32gui.GetWindowText(hwnd) == target.profile.title
+            and win32gui.GetWindowText(hwnd) == target.title
             and re.fullmatch(r"Qt\d+QWindowIcon", win32gui.GetClassName(hwnd))
         ):
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
@@ -167,9 +167,9 @@ class Target:
         window.activate_window(self.hwnd, label="鹰角启动器", pause=pause)
         pause(5)  # 上游在首次绑定和自更新重绑后等待 Qt 完成首帧绘制。
         # 与当前窗口所属的启动器版本绑定，自更新后重新取图标。
-        path = self.exe.parent / "res" / "icons" / "endfield.ico"
+        path = self.exe.parent / "res" / "icons" / f"{self.installation.game}.ico"
         if not path.is_file():
-            raise RuntimeError("当前鹰角启动器缺少终末地图标，无法安全选择游戏")
+            raise RuntimeError("当前鹰角启动器缺少对应图标，无法安全选择游戏")
         with Image.open(path) as image:
             return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
@@ -192,7 +192,7 @@ class Target:
                 not selected_game(current, tab)
                 or cv2.absdiff(current[region], frame[region]).mean() > 12
             ):
-                raise RuntimeError("选中的游戏已改变，请重新确认终末地")
+                raise RuntimeError("选中的游戏已改变，请重新确认游戏")
         # 拒绝在识别期间已改变的按钮或弹窗上执行旧操作。
         delta = cv2.absdiff(current[y : y + h, x : x + w], frame[y : y + h, x : x + w])
         if not delta.size or delta.mean() > 12:

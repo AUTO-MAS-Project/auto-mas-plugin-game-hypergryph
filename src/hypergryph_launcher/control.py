@@ -1,4 +1,4 @@
-"""终末地设备。借用客户端进程观察，关闭操作始终重新确认身份。"""
+"""鹰角游戏设备。借用客户端进程观察，关闭操作始终重新确认身份。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from auto_mas_core.services import wait_until_settled
 from auto_mas_core.utils import ProcessInfo, ProcessManager, file_lock
 
 from .display import Display, validate
-from .installation import discover_installations, installation
+from .installation import current_client, discover_installations, installation
 from .schema import EndfieldDevice, EndfieldGame
 
 if sys.platform == "win32":
@@ -42,7 +42,7 @@ def identify(path):
     for proc, info in iter_scoped_process_info(
         ["name", "exe", "create_time"], current_session_only=True
     ):
-        if (info["name"] or "").casefold() != "endfield.exe":
+        if (info["name"] or "").casefold() != path.name.casefold():
             continue
         if (
             not info["exe"]
@@ -50,7 +50,7 @@ def identify(path):
             or Path(info["exe"]).resolve() != path
             or found
         ):
-            raise RuntimeError("存在无法确认归属的终末地进程，已停止自动操作")
+            raise RuntimeError("存在无法确认归属的游戏进程，已停止自动操作")
         found = (proc.pid, info["create_time"])
     return found
 
@@ -95,7 +95,7 @@ def _startup_guard(target):
         session = win32ts.ProcessIdToSessionId(os.getpid())
     with ExitStack() as locks:
         directory = Path(tempfile.gettempdir()) / "AUTO-MAS"
-        locks.enter_context(acquire(directory / f"endfield-start-{session}"))
+        locks.enter_context(acquire(directory / f"{target.game}-start-{session}"))
         if target.launcher:
             locks.enter_context(acquire(target.launcher))
         yield
@@ -131,6 +131,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         self._target = None
         self._display = None
         self._late_until = 0.0
+        self._resolved = None
 
     @property
     def busy(self):
@@ -143,8 +144,36 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
     @property
     def path(self):
         if not self.config.info.path:
-            raise ValueError("请先指定终末地客户端")
+            raise ValueError("请先指定游戏客户端")
+        if self._resolved:
+            return self._resolved
         return Path(self.config.info.path).resolve()
+
+    async def _resolve(self):
+        # 同一张设备票或迟到启动期间保持客户端身份，直到释放设备。
+        if self._held or self._late():
+            return
+        info = self.config.info
+        if not info.path:
+            self._resolved = None
+            return
+        path = Path(info.path).resolve()
+        current = await asyncio.to_thread(
+            current_client, path, info.launcher_path, info.channel
+        )
+        previous = self._resolved or path
+        if previous != current:
+            old = Display(previous, info.channel)
+            if old.pending:
+                guard = acquire(previous)
+                try:
+                    if await asyncio.to_thread(identify, previous):
+                        raise RuntimeError("原目录的游戏仍在运行，请先退出再刷新")
+                    old.restore()
+                finally:
+                    old.release()
+                    guard.close()
+        self._resolved = current
 
     async def ensure_devices(self):
         entry = self.config
@@ -175,6 +204,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
     async def refresh(self):
         async with self.operation_scope(self._operation):
+            await self._resolve()
             if (
                 await self._sync()
                 or self._held
@@ -196,6 +226,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
     async def _on_device_subscribed(self, device_uid, expect):
         async with self.operation_scope(self._operation):
+            await self._resolve()
             self._expect = validate(expect)
             self._held = acquire(self.path)
             self._target = None
@@ -227,9 +258,10 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         async with self.operation_scope(self._operation):
             self.check_subscription(uid, ticket)
             if uid not in self.config.devices:
-                raise KeyError("所选终末地设备已不存在")
+                raise KeyError("所选游戏设备已不存在")
             if update and (self.device_usage(uid) is not None or self._held):
                 raise RuntimeError("托管正在使用，不能更新游戏")
+            await self._resolve()
             temporary = None if self._held else acquire(self.path)
             try:
                 yield await self._sync()
@@ -244,7 +276,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         self._target = None
         self._late_until = 0
         # 父设备票覆盖整轮托管。客户端退出后即归还本次持有的区域显示设置。
-        if self._display.lock or not self._held:
+        if self._display.lock or (not self._held and self._display.pending):
             try:
                 self._display.restore()
             finally:
@@ -331,17 +363,19 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 self.config.info.channel,
             )
             path = target.client
+            if prepare is not None and target.game != "endfield":
+                raise ValueError("MaaEnd 仅支持终末地客户端")
             if identity and update:
-                raise RuntimeError("请先关闭终末地，再执行更新")
+                raise RuntimeError("请先关闭游戏，再执行更新")
             if not identity:
                 if self._late():
                     raise RuntimeError("上次启动尚未确认，请等待客户端出现或清理后重试")
                 with _startup_guard(target):
                     identity = await self._sync()
                     if identity and update:
-                        raise RuntimeError("请先关闭终末地，再执行更新")
+                        raise RuntimeError("请先关闭游戏，再执行更新")
                     if not identity:
-                        if not update and self._display.pending:
+                        if not update and self._display.region_pending:
                             try:
                                 self._display.restore()
                             finally:
@@ -365,7 +399,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 ProcessInfo(pid=identity[0], exe=str(path)), 300
             )
             if await self._sync() != identity:
-                raise RuntimeError("等待窗口期间终末地客户端已改变")
+                raise RuntimeError("等待窗口期间游戏客户端已改变")
 
     async def open(self, device_uid: UUID, *, ticket: LockTicket) -> None:
         await self._launch(device_uid, ticket, update=False)
@@ -387,7 +421,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                         raise RuntimeError("尚无法确认客户端已退出")
                     self._client_exited()
                     return
-                raise RuntimeError("终末地尚未启动")
+                raise RuntimeError("游戏尚未启动")
             if ticket is not TRIGGER_TICKET and self._target != identity:
                 raise RuntimeError("当前进程不是本次接管的客户端")
             proc = ProcessManager()
@@ -398,7 +432,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                     owned=False,
                 )
                 if not await proc.is_running() or await self._sync() != identity:
-                    raise RuntimeError("终末地进程已经改变")
+                    raise RuntimeError("游戏进程已经改变")
                 if action == "close":
                     try:
                         async with asyncio.timeout(60):
@@ -406,10 +440,10 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                             # 主窗口可能先消失。只等原进程退出，不再发送关闭消息。
                             while (current := await self._sync()) is not None:
                                 if current != identity:
-                                    raise RuntimeError("终末地进程已经改变")
+                                    raise RuntimeError("游戏进程已经改变")
                                 await asyncio.sleep(0.2)
                     except TimeoutError as exc:
-                        raise RuntimeError("等待终末地退出超时") from exc
+                        raise RuntimeError("等待游戏退出超时") from exc
                     self._client_exited()
                 elif action == "maximize":
                     import win32con
@@ -417,15 +451,15 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 
                     hwnd = proc.main_hwnd
                     if not hwnd:
-                        raise RuntimeError("终末地窗口不可用")
+                        raise RuntimeError("游戏窗口不可用")
                     win32gui.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
                     if (
                         win32gui.GetWindowPlacement(hwnd)[1]
                         != win32con.SW_SHOWMAXIMIZED
                     ):
-                        raise RuntimeError("无法最大化终末地窗口")
+                        raise RuntimeError("无法最大化游戏窗口")
                 elif not await getattr(proc, action + "_window")():
-                    raise RuntimeError("终末地窗口操作失败")
+                    raise RuntimeError("游戏窗口操作失败")
             finally:
                 await proc.clear()
 
@@ -448,11 +482,14 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
 def _discover():
     result = []
     for target in discover_installations():
-        label = {"CN": "官服", "Bilibili": "B服", "Global": "国际服"}[target.channel]
+        label = {"CN": "官服", "Bilibili": "B服", "Global": "国际服"}.get(
+            target.channel, target.channel
+        )
+        title = "明日方舟" if target.game == "arknights" else "明日方舟：终末地"
         result.append(
             EndfieldGame(
                 info=EndfieldGame.Info(
-                    name=f"明日方舟：终末地（{label}）",
+                    name=f"{title}（{label}）",
                     path=target.client,
                     launcher_path=target.launcher,
                     channel=target.channel,

@@ -1,0 +1,359 @@
+"""只回放安装元数据，不依赖实际登录、桌面、盘符和文件签名。"""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+from auto_mas_core import TRIGGER_TICKET
+
+from hypergryph_launcher import control, display, platforms
+from hypergryph_launcher import installation as install
+from hypergryph_launcher.schema import EndfieldGame
+
+END = "24dab91fe61d1e55938b25b74963cbc5"
+ARK = "b77c220c33d1428bb253d87d88440297"
+
+
+def touch(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    return path
+
+
+def record(body, thread=101):
+    return f"[12-28 01:02:03.004] [info] [thread {thread}] {body}\n"
+
+
+def project(game, uid):
+    return record(
+        f"csc PrintConfig item:strProjectName: {game}, strRegion: cn, strGameUUID: {uid}, strShopUrl:"
+    )
+
+
+def location(uid, path):
+    return record(
+        f"cgvm OnGameInstallPathChanged strGameUUId:{uid}, strGameInstallPath:{path}"
+    )
+
+
+def profile(tmp, entry, code, index=1, vendor="Hypergryph"):
+    logs = tmp / "AppData/LocalLow" / vendor / f"{index:032x}" / "logs"
+    logs.mkdir(parents=True)
+    games = entry.parent / "1.7.4/Games.exe"
+    (logs / "launcher.log").write_text(
+        record(f"cca. config: app_code: {code}, channel:1, sub_channel:1")
+        + record(
+            f"cha. leave Startup strHgExeFullName:{games}, strCmd: --reason=0 , bRet:true"
+        ),
+        encoding="utf8",
+    )
+    return logs / "games.log"
+
+
+@pytest.fixture
+def registered(tmp_path, monkeypatch):
+    entry = touch(tmp_path / "鹰角/Launcher.exe")
+    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: "CN"})
+    monkeypatch.setattr(install, "verify", Mock())
+    monkeypatch.setattr(control.tempfile, "tempdir", str(tmp_path))
+    return entry, profile(tmp_path, entry, "abYeZZ16BPluCFyT")
+
+
+async def test_two_games_custom_paths_override_existing_copy_and_follow_move(
+    registered, tmp_path, monkeypatch
+):
+    entry, log = registered
+    old = touch(entry.parent / "games/stale/Endfield.exe")
+    client = touch(tmp_path / "其他磁盘/可以, 自定义/Endfield.exe")
+    ark = touch(tmp_path / "任意目录/Arknights.exe")
+    log.with_name("games.1.log").write_text(
+        project("endfield", END)
+        + project("arknights", ARK)
+        + location(END, old.parent)
+        + location(ARK, ark.parent),
+        encoding="utf8",
+    )
+    log.write_text(location(END, client.parent), encoding="utf8")
+    assert {g.info.name: g.info.path for g in await control.search_installed()} == {
+        "明日方舟：终末地（官服）": client,
+        "明日方舟（官服）": ark,
+    }
+    assert install.resolve_installation(str(entry)) == str(client)
+    assert install.resolve_installation(str(ark)) is None
+    assert install.installation(ark, entry, "CN").client == ark
+    with pytest.raises(ValueError, match="安装目录"):
+        install.installation(old, entry, "CN")
+    # 移动后重启宿主，保留原游戏和渠道，客户端文件本身已不在保存路径。
+    client.unlink()
+    moved = touch(tmp_path / "第三个目录/Endfield.exe")
+    with log.open("a", encoding="utf8") as out:
+        out.write(
+            record(
+                f"cg OnGamePathSettingDlg_GamePathChanged, m_strUUID:{END}, strOldGamePath:{client.parent}, strNewGamePath:{moved.parent}"
+            )
+        )
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(client), "launcher_path": str(entry)}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    monkeypatch.setattr(control, "identify", Mock(return_value=None))
+    await ctrl.refresh()
+    assert ctrl.path == moved
+    control.identify.assert_called_with(moved)
+    uid = game.devices["client"].uid
+    await ctrl._on_device_subscribed(uid, {})
+    try:
+        with log.open("a", encoding="utf8") as out:
+            out.write(location(END, old.parent))
+        await ctrl.refresh()
+        assert ctrl.path == moved
+    finally:
+        await ctrl._on_device_unsubscribed(uid)
+    await ctrl.refresh()
+    assert ctrl.path == old
+
+
+def test_game_config_pairs_threads_and_ignores_non_games(registered, tmp_path):
+    entry, log = registered
+    ark = touch(tmp_path / "异地/Arknights.exe")
+    other = touch(tmp_path / "无关/Arknights.exe")
+    log.write_text(
+        record(f"clgu enter ReadGameConfig strGameInstallPath:{ark.parent}", 30)
+        + record(f"clgu enter ReadGameConfig strGameInstallPath:{other.parent}", 31)
+        + record(
+            f"clgu leave ReadGameConfig bParseUninstallInfo:false, strGameVer:79.0, strEntry:Arknights.exe, strRegion:cn, strGameUUID:{ARK}, strUninstallPath:",
+            30,
+        )
+        + record(
+            f"clgu leave ReadGameConfig bParseUninstallInfo:false, strEntry:POPUCOM.exe, strRegion:cn, strGameUUID:{END}, strUninstallPath:",
+            31,
+        )
+        + record(
+            f"clgu leave ReadGameConfig bParseUninstallInfo:false, strEntry:Arknights.exe, strRegion:cn, strGameUUID:{ARK}, strUninstallPath:",
+            31,
+        ),
+        encoding="utf8",
+    )
+    assert list(install.discover_installations()) == [
+        install.Installation(ark, entry, "CN")
+    ]
+    assert install.installation(ark).launcher == entry
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "relative", r"\\server\share", r"\\?\C:\device", "missing"]
+)
+def test_invalid_or_cleared_location_never_selects_residual(registered, bad):
+    entry, log = registered
+    old = touch(entry.parent / "games/old/Endfield.exe")
+    log.write_text(
+        project("endfield", END)
+        + location(END, old.parent)
+        + location(END, old.parent / "missing" if bad == "missing" else bad),
+        encoding="utf8",
+    )
+    assert list(install.discover_installations()) == []
+    with pytest.raises(ValueError):
+        install.current_client(old, entry, "CN")
+
+
+async def test_bili_launchers_global_and_platforms_separate(tmp_path, monkeypatch):
+    expected = {}
+    entries = {}
+    for index, (channel, code, game, name) in enumerate(
+        (
+            ("Bilibili", "Ae1Pa3Oi2PRHpLAP", "arknights", "Arknights.exe"),
+            ("Bilibili", "RhAij5MdwvTWpQ8N", "endfield", "Endfield.exe"),
+            ("Global", "TiaytKBUIEdoEwRT", "endfield", "Endfield.exe"),
+            ("TapTap", "platform", "endfield", "Endfield.exe"),
+            ("Epic", "platform", "endfield", "Endfield.exe"),
+        ),
+        1,
+    ):
+        launcher = touch(tmp_path / f"launcher-{index}/Launcher.exe")
+        client = touch(tmp_path / f"分区-{index}" / name)
+        if game == "arknights":
+            ark_launcher = launcher
+        elif channel != "TapTap":
+            entries[launcher] = channel
+        vendor = "GRYPHLINK" if channel in {"Global", "Epic"} else "Hypergryph"
+        log = profile(tmp_path, launcher, code, index, vendor)
+        uid = f"{index + 1:032x}"
+        log.write_text(
+            project(game, uid)
+            + location(uid, client.parent)
+            + (
+                record(
+                    f"cgv enter _TryUseOldDefGamePathForTaptapIfNeed, m_strUUID:{uid}, bCn_Taptap:true, strGameInstallPath:{client.parent}"
+                )
+                if channel == "TapTap"
+                else ""
+            ),
+            encoding="utf8",
+        )
+        expected[client] = (channel, launcher)
+    monkeypatch.setattr(install, "registered_launchers", entries.copy)
+    install.winreg.QueryValue.side_effect = lambda root, key: (
+        f'"{ark_launcher}" "%1"' if "Ae1Pa3Oi2PRHpLAP" in key else ""
+    )
+    monkeypatch.setattr(install, "verify", Mock())
+    games = await control.search_installed()
+    assert {
+        g.info.path: (g.info.channel, g.info.launcher_path) for g in games
+    } == expected
+    ark, end = list(expected)[:2]
+    assert install.installation(ark).title == "明日方舟"
+    with pytest.raises(ValueError, match="安装"):
+        install.installation(ark, expected[end][1], "Bilibili")
+    assert install.resolve_installation(str(ark)) is None
+
+
+def test_bili_protocols_bind_their_own_game_even_without_logs(tmp_path, monkeypatch):
+    ak = touch(tmp_path / "bili-ak/Launcher.exe")
+    end = touch(tmp_path / "bili-end/Launcher.exe")
+    arknights = touch(tmp_path / "other/Arknights.exe")
+    endfield = touch(tmp_path / "custom/Endfield.exe")
+
+    def command(root, key):
+        if "Ae1Pa3Oi2PRHpLAP" in key:
+            return f'"{ak}" "%1"'
+        if "RhAij5MdwvTWpQ8N" in key:
+            return f'"{end}" "%1"'
+        raise FileNotFoundError
+
+    install.winreg.QueryValue.side_effect = command
+    monkeypatch.setattr(install, "verify", Mock())
+    assert install.installation(arknights, ak, "Bilibili").launcher == ak
+    assert install.installation(endfield, end, "Bilibili").launcher == end
+    for client, wrong in ((arknights, end), (endfield, ak)):
+        with pytest.raises(ValueError, match="安装登记"):
+            install.installation(client, wrong, "Bilibili")
+        touch(wrong.parent / "games/stale" / client.name)
+    assert not list(install.discover_installations())
+
+
+async def test_arknights_never_uses_endfield_settings_or_launch(
+    registered, tmp_path, monkeypatch
+):
+    entry, log = registered
+    ark = touch(tmp_path / "custom/Arknights.exe")
+    log.write_text(
+        project("arknights", ARK) + location(ARK, ark.parent), encoding="utf8"
+    )
+    state = display.Display(ark)
+    touch(state.record)
+    state.apply({"resolution": (1280, 720)})
+    state.restore()
+    assert state.record.is_file() and not state.pending
+    game = EndfieldGame.build(
+        payload={"info": {"path": str(ark), "launcher_path": str(entry)}}
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.ensure_devices()
+    monkeypatch.setattr(
+        control,
+        "iter_scoped_process_info",
+        lambda *a, **k: [(None, {"name": "Endfield.exe"})],
+    )
+    assert control.identify(ark) is None
+    prepare = Mock()
+    with pytest.raises(ValueError, match="MaaEnd"):
+        await ctrl.open_with_launcher(
+            game.devices["client"].uid, ticket=TRIGGER_TICKET, prepare=prepare
+        )
+    prepare.assert_not_called()
+
+
+def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
+    epic = touch(tmp_path / "Epic/EpicGamesLauncher/Data/Manifests/a.item")
+    root = tmp_path / "Other/Launcher"
+    epic.write_text(
+        json.dumps({"AppName": "endfield", "InstallLocation": str(root)}),
+        encoding="utf8",
+    )
+    assert list(platforms.epic_launchers("endfield")) == [root / "Launcher.exe"]
+    assert not list(platforms.epic_launchers("another"))
+    library = tmp_path / "Custom library"
+    vdf = touch(tmp_path / "steamapps/libraryfolders.vdf")
+    vdf.write_text('"1" { "path" ' + json.dumps(str(library)) + " }", encoding="utf8")
+    acf = touch(library / "steamapps/appmanifest_4732690.acf")
+    acf.write_text(
+        '"AppState" { "appid" "4732690" "installdir" "custom name" }', encoding="utf8"
+    )
+    client = touch(library / "steamapps/common/custom name/Endfield.exe")
+    monkeypatch.setattr(platforms, "_steam_roots", lambda: (tmp_path,))
+    monkeypatch.setattr(install, "registered_launchers", dict)
+    monkeypatch.setattr(install, "verify", Mock())
+    assert control._discover()[0].info.path == client
+    old = touch(tmp_path / "old/Endfield.exe")
+    with pytest.raises(ValueError, match="Steam"):
+        install.installation(old, None, "Steam")
+    assert install.installation(client, None, "Steam").client == client
+    acf.write_text('"appid" "999" "installdir" "custom name"', encoding="utf8")
+    assert control._discover() == []
+    with pytest.raises(ValueError, match="Steam"):
+        install.installation(client, None, "Steam")
+
+
+@pytest.mark.parametrize("channel", ["Epic", "TapTap"])
+def test_platform_must_confirm_launcher_and_client(tmp_path, monkeypatch, channel):
+    entry = touch(tmp_path / "live/Launcher.exe")
+    stale = touch(tmp_path / "stale/Launcher.exe")
+    client = touch(tmp_path / "current game/Endfield.exe")
+    old = touch(entry.parent / "games/old/Endfield.exe")
+    monkeypatch.setattr(install, "registered_launchers", lambda: {entry: channel})
+    monkeypatch.setattr(install, "verify", Mock())
+    with pytest.raises(ValueError, match=channel):
+        install.installation(client, entry, channel)
+    log = profile(tmp_path, entry, "platform")
+    log.write_text(
+        project("endfield", END) + location(END, client.parent), encoding="utf8"
+    )
+    assert install.installation(client, entry, channel).client == client
+    with pytest.raises(ValueError):
+        install.installation(client, stale, channel)
+    with pytest.raises(ValueError):
+        install.installation(old, entry, channel)
+
+
+async def test_offline_other_channel_does_not_claim_region_backup(
+    registered, tmp_path, monkeypatch
+):
+    entry, _ = registered
+    cn = touch(entry.parent / "games/a/Endfield.exe")
+    bili = touch(tmp_path / "bili/Launcher.exe")
+    other = touch(bili.parent / "games/b/Endfield.exe")
+    monkeypatch.setattr(
+        install, "registered_launchers", lambda: {entry: "CN", bili: "Bilibili"}
+    )
+    monkeypatch.setattr(control, "identify", lambda path: None)
+    owner = display.Display(cn)
+    touch(owner.record).write_text(
+        json.dumps({"path": str(cn), "changes": []}), encoding="utf8"
+    )
+    game = EndfieldGame.build(
+        payload={
+            "info": {
+                "channel": "Bilibili",
+                "path": str(other),
+                "launcher_path": str(bili),
+            }
+        }
+    )
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.refresh()
+    assert not ctrl.recovery_pending and owner.pending
+    try:
+        with pytest.raises(RuntimeError, match="另一套"):
+            ctrl._display.apply({"auto_hdr": "Enable"})
+    finally:
+        await ctrl.close_resources()
+    assert owner.pending
+    try:
+        owner.restore()
+    finally:
+        owner.release()
+    assert not owner.pending

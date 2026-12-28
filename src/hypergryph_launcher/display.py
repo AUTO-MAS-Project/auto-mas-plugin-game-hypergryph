@@ -116,6 +116,7 @@ class Display:
             GLOBAL_GAME if LAUNCHERS[channel].setting_region == "Global" else GAME
         )
         self.exe = str(path.resolve())
+        self.enabled = path.name.casefold() == "endfield.exe"
         self.record = (
             Path(os.environ["LOCALAPPDATA"])
             / "AUTO-MAS"
@@ -125,8 +126,21 @@ class Display:
         self.lock = None
 
     @property
+    def region_pending(self):
+        return self.enabled and self.record.exists()
+
+    @property
     def pending(self):
-        return self.record.exists()
+        if not self.region_pending:
+            return False
+        try:
+            backup = json.loads(self.record.read_text(encoding="utf8"))
+            return Path(backup["path"]) == Path(self.exe)
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError):
+            # 损坏的备份不能被覆盖，保留原有错误提示。
+            return True
 
     def _acquire(self):
         if self.lock is None:
@@ -148,10 +162,10 @@ class Display:
                 handle.close()
 
     def apply(self, expect):
-        if not validate(expect):
+        if not self.enabled or not validate(expect):
             return
         self._acquire()
-        if self.pending:
+        if self.region_pending:
             self.restore()
         changes = []
         if "resolution" in expect:
@@ -181,7 +195,7 @@ class Display:
             raise
 
     def restore(self):
-        if not self.pending:
+        if not self.region_pending:
             return
         self._acquire()
         backup = json.loads(self.record.read_text(encoding="utf8"))

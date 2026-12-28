@@ -30,7 +30,7 @@
 # https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/assets/resource/pipeline/GameLauncher.json
 # 2026-12-28  OpenAI Codex  移植平台链接分流、多语言识别及按渠道重绑窗口。Epic 委托桌面外壳打开。
 
-"""终末地启动器流程。绑定安装独立运行，不调用 MaaEnd 或控制游戏内登录。"""
+"""鹰角启动器流程。绑定安装独立运行，不调用 MaaEnd 或控制游戏内登录。"""
 
 from __future__ import annotations
 
@@ -160,6 +160,7 @@ def _drive(install: Installation, update_only, start, client, stop):
     selected = progress = None
     last_progress = started
     phase = "打开启动器"
+    game = "明日方舟" if install.game == "arknights" else "终末地"
     try:
         _pause(0, stop)
         path = install.launcher
@@ -196,7 +197,7 @@ def _drive(install: Installation, update_only, start, client, stop):
                 frame = selected = None
                 icon = target.wake(lambda t: _pause(t, stop))
                 if not updating:
-                    phase = "确认终末地"
+                    phase = f"确认{game}"
                     deadline = min(deadline, time.monotonic() + 120)
             try:
                 frame = target.capture()
@@ -313,7 +314,7 @@ def _drive(install: Installation, update_only, start, client, stop):
             tab = _icon(frame, icon)
             if not tab:
                 if selected and not updating:
-                    raise RuntimeError("无法确认选中的终末地，请重新检查启动器")
+                    raise RuntimeError(f"无法确认选中的{game}，请重新检查启动器")
                 _pause(1, stop)
                 continue
             # 点击动画会放大图标，位置按中心判断。已选中时只复核，不再点击。
@@ -327,14 +328,14 @@ def _drive(install: Installation, update_only, start, client, stop):
                 _pause(0.6, stop)
                 continue
             if any(abs(x - y) > 5 for x, y in zip(center, selected, strict=True)):
-                raise RuntimeError("启动器游戏列表已改变，请重新确认终末地")
+                raise RuntimeError(f"启动器游戏列表已改变，请重新确认{game}")
             if not selected_game(frame, tab):
                 # 切页动画期间只复读，不重发点击。确认后若失去选中框立即停止。
                 if selection_frames > 1:
                     selection_frames -= 1
                     _pause(0.6, stop)
                     continue
-                raise RuntimeError("未能确认已选中终末地，请检查启动器")
+                raise RuntimeError(f"未能确认已选中{game}，请检查启动器")
             selection_frames = 0
             yellow = _yellow(frame)
             actions = _tool_ocr.ocr_image(frame, _ACTION)
