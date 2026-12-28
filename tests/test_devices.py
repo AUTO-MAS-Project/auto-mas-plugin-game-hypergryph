@@ -14,6 +14,7 @@ from auto_mas_core import (
     Config,
     DeviceStatus,
     DeviceSubscribeError,
+    GameEntry,
     config_manager,
 )
 from auto_mas_core.host.core import GameManager
@@ -429,6 +430,9 @@ async def managed_clients(files, monkeypatch):
     monkeypatch.setattr(Config, "GameConfig", games)
     handles = []
     subscriber = uuid4()
+    # 旧版宿主不支持同一任务切换串行客户端。仅在旧宿主的显示恢复用例中，
+    # 两张票由各自的测试管理器持有，仍验证同一进程的区域互斥和票据归属。
+    managers = []
     try:
         for channel, path in (("CN", client), ("Bilibili", other)):
             uid = games.add(
@@ -447,7 +451,16 @@ async def managed_clients(files, monkeypatch):
                 config=game, control_class=control.EndfieldControl
             )
             await ctrl.ensure_devices()
-            _, ticket = await GameManager.subscribe(uid, subscriber_id=subscriber)
+            assert game.info.concurrent_execution is False
+            assert not any(
+                hint["field"] == "concurrent_execution"
+                for hint in game._get_ui_hints()["info"]
+            )
+            manager = GameManager
+            if handles and not hasattr(GameEntry, "serial_account_switch"):
+                manager = type(GameManager)()
+            _, ticket = await manager.subscribe(uid, subscriber_id=subscriber)
+            managers.append((manager, ticket))
             handles.append(
                 await ctrl.subscribe_device(
                     ticket,
@@ -461,8 +474,8 @@ async def managed_clients(files, monkeypatch):
         yield state, *handles
     finally:
         state.identity = None
-        for handle in reversed(handles):
-            await GameManager.unsubscribe(handle.ticket)
+        for manager, ticket in reversed(managers):
+            await manager.unsubscribe(ticket)
 
 
 @pytest.mark.parametrize(

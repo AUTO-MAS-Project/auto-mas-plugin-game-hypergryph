@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
 from auto_mas_core import (
     STANDARD_BLOCKED_DIRS,
@@ -99,7 +99,17 @@ class EndfieldDevice(GameDeviceEntry):
 
 
 class EndfieldGame(GameEntry):
+    serial_account_switch: ClassVar[bool] = True
+
     class Info(GameEntry.Info):
+        concurrent_execution: Annotated[bool, ui(visibility=UiVisibility.HIDE)] = False
+
+        @field_validator("concurrent_execution", mode="before")
+        @classmethod
+        def force_serial(cls, value):
+            # 包括旧配置、导入和分身快照，游戏与启动器共用桌面资源。
+            return False
+
         type: Annotated[Literal["client"], ui(visibility=UiVisibility.HIDE)] = "client"
         channel: Annotated[Channel, ui(span=24)] = Field(
             default="CN", description="发行渠道"
