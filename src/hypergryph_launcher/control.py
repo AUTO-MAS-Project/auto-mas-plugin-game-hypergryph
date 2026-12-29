@@ -22,6 +22,7 @@ from auto_mas_core import (
     config_manager,
 )
 from auto_mas_core.host.config import ConfigAggregateError
+from auto_mas_core.host.config_errors import ReportableError
 from auto_mas_core.host.utils_common_process_manager import wait_process_window_ready
 from auto_mas_core.host.utils_common_process_operations import iter_scoped_process_info
 from auto_mas_core.services import wait_until_settled
@@ -306,6 +307,12 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 except _CLIENT_ERRORS as exc:
                     errors.append(exc)
             await self._discover_devices(errors)
+            # 同一次刷新中，另一款游戏的路径错误不能掩盖可向用户说明的拒删原因。
+            for error in errors:
+                if isinstance(error, ConfigAggregateError) and any(
+                    isinstance(reason, ReportableError) for reason in error.errors
+                ):
+                    raise error
             if errors:
                 raise errors[0]
 

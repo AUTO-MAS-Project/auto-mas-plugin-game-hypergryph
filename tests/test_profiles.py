@@ -339,6 +339,45 @@ async def test_clear_before_refresh_preserves_uninstall_evidence_across_restart(
         config_manager.unregister_root(restored)
 
 
+async def test_refresh_preserves_referenced_device_and_surfaces_rejection(
+    two_clients, monkeypatch
+):
+    from app.config import ConfigAggregateError
+    from app.config.errors import ReportableError
+
+    entry, log, end, ark = two_clients
+    monkeypatch.setattr(control, "identify", lambda _: None)
+    game = EndfieldGame.build(payload={"info": {"launcher_path": str(entry)}})
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.refresh()
+    original = game.devices["arknights"]
+    end.unlink()
+    ark.unlink()
+    with log.open("a", encoding="utf8") as stream:
+        stream.write(
+            record(
+                f"clgu leave UninstallGame strGameInstallPath:{ark.parent}, strLauncherTempDir:temp, bCancelUninstall:false"
+            )
+        )
+
+    async def reject(sender, event):
+        if event.uid == original.uid:
+            raise ReportableError("设备仍被托管引用，请先解除绑定")
+
+    game.devices.connect(reject, kind="remove")
+    try:
+        with pytest.raises(ConfigAggregateError, match="设备仍被托管引用"):
+            await ctrl.refresh()
+        assert game.devices["arknights"] is original
+        assert "client" in game.devices
+    finally:
+        game.devices.disconnect(reject, kind="remove")
+    end.touch()
+    await ctrl.refresh()
+    assert "arknights" not in game.devices and "client" in game.devices
+
+
 async def test_both_paths_blank_first_device_failure_does_not_hide_second(
     two_clients, monkeypatch
 ):
