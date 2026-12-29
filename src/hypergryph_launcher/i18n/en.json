@@ -4,8 +4,6 @@
   "plugins.hypergryph_launcher.game.config.info.arknights_path.label": "Arknights client (optional)",
   "plugins.hypergryph_launcher.game.config.info.launcher_path.label": "Launcher",
   "plugins.hypergryph_launcher.game.config.info.channel.label": "Channel",
-  "plugins.hypergryph_launcher.game.config.action.update_game.label": "Update Endfield",
-  "plugins.hypergryph_launcher.game.config.action.update_arknights.label": "Update Arknights",
   "plugins.hypergryph_launcher.device.config.action.update_game.label": "Update game",
   "plugins.hypergryph_launcher.panel.maintenance.client": "Endfield",
   "plugins.hypergryph_launcher.panel.maintenance.arknights": "Arknights",
