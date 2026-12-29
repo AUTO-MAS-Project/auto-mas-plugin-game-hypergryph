@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, Literal
 
 from auto_mas_core import (
     STANDARD_BLOCKED_DIRS,
@@ -99,8 +99,6 @@ class EndfieldDevice(GameDeviceEntry):
 
 
 class EndfieldGame(GameEntry):
-    serial_account_switch: ClassVar[bool] = True
-
     class Info(GameEntry.Info):
         concurrent_execution: Annotated[bool, ui(visibility=UiVisibility.HIDE)] = False
 

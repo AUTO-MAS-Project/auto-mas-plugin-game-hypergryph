@@ -14,7 +14,6 @@ from auto_mas_core import (
     Config,
     DeviceStatus,
     DeviceSubscribeError,
-    GameEntry,
     config_manager,
 )
 from auto_mas_core.host.core import GameManager
@@ -430,8 +429,7 @@ async def managed_clients(files, monkeypatch):
     monkeypatch.setattr(Config, "GameConfig", games)
     handles = []
     subscriber = uuid4()
-    # 旧版宿主不支持同一任务切换串行客户端。仅在旧宿主的显示恢复用例中，
-    # 两张票由各自的测试管理器持有，仍验证同一进程的区域互斥和票据归属。
+    # 模拟两个独立宿主共用桌面，验证进程与显示设置的互斥，不绕过单个宿主的串行锁。
     managers = []
     try:
         for channel, path in (("CN", client), ("Bilibili", other)):
@@ -456,9 +454,7 @@ async def managed_clients(files, monkeypatch):
                 hint["field"] == "concurrent_execution"
                 for hint in game._get_ui_hints()["info"]
             )
-            manager = GameManager
-            if handles and not hasattr(GameEntry, "serial_account_switch"):
-                manager = type(GameManager)()
+            manager = type(GameManager)()
             _, ticket = await manager.subscribe(uid, subscriber_id=subscriber)
             managers.append((manager, ticket))
             handles.append(
