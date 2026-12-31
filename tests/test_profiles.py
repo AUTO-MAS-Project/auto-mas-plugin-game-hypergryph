@@ -297,7 +297,7 @@ async def test_clear_both_paths_and_resolve_by_launcher_without_rebinding(
 
 
 async def test_clear_before_refresh_preserves_uninstall_evidence_across_restart(
-    two_clients, tmp_path, monkeypatch
+    two_clients, tmp_path, monkeypatch, enabled_launcher
 ):
     entry, log, end, ark = two_clients
     monkeypatch.setattr(control, "identify", lambda _: None)

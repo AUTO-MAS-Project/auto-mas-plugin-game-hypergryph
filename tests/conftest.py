@@ -6,6 +6,17 @@ from unittest.mock import Mock
 import pytest
 
 from hypergryph_launcher import installation, platforms
+from hypergryph_launcher.plugin import Plugin
+
+
+@pytest.fixture
+async def enabled_launcher():
+    plugin = Plugin()
+    await plugin.on_enable()
+    try:
+        yield plugin
+    finally:
+        await plugin.on_teardown()
 
 
 @pytest.fixture(autouse=True)

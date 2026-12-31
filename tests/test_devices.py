@@ -20,7 +20,7 @@ from auto_mas_core.host.core import GameManager
 
 from hypergryph_launcher import control, display, launcher
 from hypergryph_launcher import installation as install
-from hypergryph_launcher.plugin import check_added_game
+from hypergryph_launcher.plugin import Plugin, check_added_game
 from hypergryph_launcher.schema import EndfieldGame
 
 
@@ -46,7 +46,9 @@ def cn_install(files):
     return install.Installation(client, entry, "CN")
 
 
-async def test_discover_registered_channels_and_stale_uninstall(tmp_path, monkeypatch):
+async def test_discover_registered_channels_and_stale_uninstall(
+    tmp_path, monkeypatch, enabled_launcher
+):
     # 三服同机。B 服卸载项指向旧目录，只剩协议里的新路径有效。
     roots = {}
     for channel in ("CN", "Bilibili", "Global"):
@@ -145,7 +147,26 @@ def test_search_only_same_install(files):
     assert control._discover() == []
 
 
-async def test_changing_one_path_checks_the_saved_pair(files):
+async def test_import_does_not_register_a_second_path_check(monkeypatch):
+    # 分身只导入配置类，实际的路径校验由启用插件的宿主负责。
+    game = EndfieldGame.build()
+    await game.activate()
+    check = AsyncMock()
+    monkeypatch.setattr(EndfieldGame, "check_installation", check)
+    plugin = Plugin()
+    for _ in range(2):
+        await game.update(EndfieldGame.model_validate({"info": {"channel": "Global"}}))
+        check.assert_not_awaited()
+        await plugin.on_enable()
+        try:
+            await game.update(EndfieldGame.model_validate({"info": {"channel": "CN"}}))
+            check.assert_awaited_once_with("channel")
+        finally:
+            await plugin.on_disable()
+        check.reset_mock()
+
+
+async def test_changing_one_path_checks_the_saved_pair(files, enabled_launcher):
     entry, bundle, path = files
     game = EndfieldGame.build(
         payload={"info": {"path": str(path), "launcher_path": str(entry)}}

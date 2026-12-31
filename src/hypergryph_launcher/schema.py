@@ -231,7 +231,6 @@ class EndfieldGame(GameEntry):
         )
 
 
-@EndfieldGame.connect(phase="runtime", group="info")
 async def check_path_change(sender, event):
     if (
         event.field in ("path", "arknights_path", "launcher_path", "channel")
