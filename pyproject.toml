@@ -21,6 +21,7 @@ dependencies = [
 ]
 
 [project.urls]
+Changelog = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph/blob/main/CHANGELOG.md"
 Homepage = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph"
 Repository = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph"
 Documentation = "https://github.com/AUTO-MAS-Project/auto-mas-plugin-game-hypergryph/blob/main/README.md"
