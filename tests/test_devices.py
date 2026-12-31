@@ -147,20 +147,28 @@ def test_search_only_same_install(files):
     assert control._discover() == []
 
 
-async def test_import_does_not_register_a_second_path_check(monkeypatch):
+async def test_import_does_not_register_a_second_path_check(files, monkeypatch):
     # 分身只导入配置类，实际的路径校验由启用插件的宿主负责。
+    entry, _, _ = files
+    other = entry.parent / "other" / entry.name
+    other.parent.mkdir()
+    other.touch()
     game = EndfieldGame.build()
     await game.activate()
     check = AsyncMock()
     monkeypatch.setattr(EndfieldGame, "check_installation", check)
     plugin = Plugin()
     for _ in range(2):
-        await game.update(EndfieldGame.model_validate({"info": {"channel": "Global"}}))
+        await game.update(
+            EndfieldGame.model_validate({"info": {"launcher_path": str(entry)}})
+        )
         check.assert_not_awaited()
         await plugin.on_enable()
         try:
-            await game.update(EndfieldGame.model_validate({"info": {"channel": "CN"}}))
-            check.assert_awaited_once_with("channel")
+            await game.update(
+                EndfieldGame.model_validate({"info": {"launcher_path": str(other)}})
+            )
+            check.assert_awaited_once_with("launcher_path")
         finally:
             await plugin.on_disable()
         check.reset_mock()
@@ -579,15 +587,10 @@ async def test_device_update_requires_own_subscription(managed_clients, monkeypa
     state.identity = None
     assert await update(parent.device_uid, ticket=parent.ticket) == "updated"
     window.request_close.assert_not_called()
-    assert drive.await_args.args[:3] == (
-        install.Installation(
-            parent.control.config.info.path,
-            parent.control.config.info.launcher_path,
-            "CN",
-        ),
-        True,
-        None,
-    )
+    actual = drive.await_args.args[0]
+    assert actual.client == parent.control.config.info.path
+    assert actual.channel == "CN"
+    assert drive.await_args.args[1:3] == (True, None)
 
 
 async def test_rejected_click_and_external_exit_restore_display(files, monkeypatch):

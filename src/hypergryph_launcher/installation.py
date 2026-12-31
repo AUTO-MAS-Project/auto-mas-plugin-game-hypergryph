@@ -37,12 +37,12 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
 from .platforms import epic_launchers, steam_clients
-from .profiles import BILI_ARK, CLIENTS, game_paths, profiles
+from .locator import (CLIENTS as _LOCATOR_CLIENTS, installation_root, iter_sites, read_site, site_channel)
+from .profiles import BILI_ARK, CLIENTS, local_path
 
 if sys.platform == "win32":
     import winreg
@@ -116,6 +116,7 @@ class Installation:
     client: Path
     launcher: Path | None
     channel: Channel
+    config_id: str | None = None
 
     @property
     def profile(self) -> LauncherInfo:
@@ -203,10 +204,6 @@ def registered_launchers() -> dict[Path, Channel | None]:
     return result
 
 
-class InvalidSignature(ValueError):
-    """文件签名或发行者不符，区别于签名检查本身未能完成。"""
-
-
 def verify(path: Path, channel: Channel) -> None:
     publisher = (
         "GRYPH FRONTIER PTE. LTD."
@@ -222,8 +219,7 @@ def verify(path: Path, channel: Channel) -> None:
             "-Command",
             (
                 "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:MAS_BINARY; "
-                "if ($null -eq $s) { exit 1 }; "
-                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne $env:MAS_PUBLISHER) { exit 2 }"
+                "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -ne $env:MAS_PUBLISHER) { exit 1 }"
             ),
         ],
         env={
@@ -237,37 +233,8 @@ def verify(path: Path, channel: Channel) -> None:
         capture_output=True,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    if probe.returncode == 2:
-        raise InvalidSignature(f"鹰角官方文件签名不匹配 {path.name}")
     if probe.returncode:
         raise ValueError(f"无法验证鹰角官方文件签名 {path.name}")
-
-
-@lru_cache(maxsize=64)
-def _refresh_signature(path: Path, channel: Channel, stamp: tuple[int, ...]) -> bool:
-    # 游戏页会连续刷新。仅复用同一文件的展示结果，启动和更新仍须独立校验。
-    try:
-        verify(path, channel)
-    except InvalidSignature:
-        return False
-    return True
-
-
-def usable_client(path: Path, channel: Channel) -> bool:
-    # Steam 只会按应用 ID 启动当前库中的客户端，旧盘残留副本无法作为启动目标。
-    if channel == "Steam" and path != _steam_client():
-        return False
-    try:
-        info = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    if not stat.S_ISREG(info.st_mode):
-        return False
-    return _refresh_signature(
-        path,
-        channel,
-        (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns),
-    )
 
 
 def _owner(path: Path) -> Path | None:
@@ -278,20 +245,6 @@ def _owner(path: Path) -> Path | None:
         ):
             return launcher_entry(folder.parent / "Launcher.exe")
     return None
-
-
-class ClientUnavailable(ValueError):
-    """旧文件无法使用，也没有可以接管的新客户端。"""
-
-    def __init__(self, launcher: Path | None, reason: str):
-        super().__init__(reason)
-        self.launcher = launcher
-
-
-def _steam_client() -> Path | None:
-    app = LAUNCHERS["Steam"].launch_url.rsplit("/", 1)[-1]
-    clients = {p.resolve() for p in steam_clients(app) if p.is_file()}
-    return clients.pop() if len(clients) == 1 else None
 
 
 class Catalog:
@@ -309,85 +262,91 @@ class Catalog:
                 self.bili_games[entry] = "arknights"
         self.paths: dict[tuple[Path | None, str], Path | None] = {}
         self._load_profiles()
-        if client := _steam_client():
-            self.paths[None, "endfield"] = client
+        steam = LAUNCHERS["Steam"].launch_url.rsplit("/", 1)[-1]
+        clients = {p.resolve() for p in steam_clients(steam) if p.is_file()}
+        if clients:
+            self.paths[None, "endfield"] = clients.pop() if len(clients) == 1 else None
 
     def _load_profiles(self):
-        for profile in profiles():
-            folder_id = profile.logs.parent.name.lower()
-            channel = next(
-                (
-                    ch
-                    for ch, info in LAUNCHERS.items()
-                    if info.protocol_key
-                    and (
-                        info.protocol_key.endswith("-" + profile.code)
-                        if profile.code
-                        else info.uninstall_key == folder_id
-                    )
-                ),
-                None,
-            )
-            if profile.code == BILI_ARK:
-                channel = "Bilibili"
-            entry = profile.launcher
+        # 渠道归属：配置目录名与卸载项键名一致（见 locator._SITE_CHANNELS）；
+        # 其余站点（Epic / TapTap）由登记或已有实例的 channel 确定，不猜渠道。
+        for site in iter_sites():
+            reading = read_site(site)
+            if reading.status != "ok":
+                continue
+            channel = site_channel(site)
+            entry: Path | None = None
+            # 以配置给出的游戏路径反推安装根，与已登记启动器比对
+            for client in reading.games.values():
+                root = installation_root(client)
+                if root is None:
+                    continue
+                registered_entry = root / "Launcher.exe"
+                if registered_entry in self.entries:
+                    if channel is None:
+                        channel = self.entries[registered_entry]
+                    entry = registered_entry
+                    break
+                if channel in ("Bilibili", "TapTap") or (
+                    channel is None and (root / ".taptap").is_dir()
+                ):
+                    # B 服明日方舟由独立协议登记（启动器目录可能不在 entries）；
+                    # TapTap 平台安装根不在登记里，用平台标记发现。
+                    if channel is None:
+                        channel = "TapTap"
+                    entry = registered_entry
+                    break
+                if channel in ("CN", "Global") and registered_entry.is_file():
+                    entry = registered_entry
+                    break
             if entry is None:
-                # 没有启动路径时，只能用唯一的同渠道登记对应到该配置。
+                # 安装根找不到 Launcher.exe（例如游戏被移到自定义目录）时，
+                # 用唯一的同渠道登记对应到该配置。
                 matches = [p for p, ch in self.entries.items() if ch and ch == channel]
-                if channel == "Bilibili":
-                    game = "arknights" if profile.code == BILI_ARK else "endfield"
-                    matches = [p for p in matches if self.bili_games[p] == game]
-                if len(matches) != 1:
-                    continue
-                entry = matches[0]
-            try:
-                entry = launcher_entry(entry)
-            except (OSError, ValueError):
+                if len(matches) == 1:
+                    entry = matches[0]
+            if entry is None or channel is None:
                 continue
-            paths, tap = game_paths(profile, single=channel != "CN")
-            if tap:
-                channel = "TapTap"
-                self.entries.setdefault(entry, channel)
             registered = self.entries.get(entry)
-            if not registered:
+            if registered is not None and registered != channel:
                 continue
-            if channel and channel != registered:
-                self.entries[entry] = None
-                continue
-            for game, client in paths.items():
-                if registered == "Bilibili" and game != self.bili_games[entry]:
+            # 未登记也可能（如 B 服明日方舟由协议登记），使用配置里的渠道
+            if registered is None:
+                self.entries[entry] = channel
+            if channel == "Bilibili" and entry not in self.bili_games:
+                # 记录该 B 服安装对应的游戏，避免两款 B 服交叉绑定
+                games = set(reading.games)
+                if "arknights" in games and "endfield" not in games:
+                    self.bili_games[entry] = "arknights"
+                elif "endfield" in games:
+                    self.bili_games[entry] = "endfield"
+            for game, client in reading.games.items():
+                if channel == "Bilibili" and game != self.bili_games.get(entry):
                     continue
+                try:
+                    client = client.resolve()
+                except (OSError, ValueError):
+                    client = None
                 key = (entry, game)
-                if client:
-                    try:
-                        client = client.resolve()
-                    except (OSError, ValueError):
-                        client = None
                 self.paths[key] = (
                     client if self.paths.get(key, client) == client else None
                 )
-
     def missing_client(
         self, path: Path, launcher: Path | None, channel: Channel
     ) -> Installation:
-        """原客户端不可用时只接受同一启动器、同一游戏的有效替代。"""
+        """仅在旧文件消失后定位同款游戏，不能用当前唯一的同渠道安装推断旧档归属。"""
         game = path.stem.lower()
         if launcher is None and channel != "Steam":
             launcher = _owner(path)
             if launcher is None:
-                raise ClientUnavailable(
-                    None, "无法确定原游戏的启动器，请重新选择启动器和客户端"
-                )
+                raise ValueError("无法确定原游戏的启动器，请重新选择启动器和客户端")
         if launcher and self.entries.get(launcher) != channel:
-            raise ClientUnavailable(None, "启动器登记渠道已改变，请检查安装")
-        current = self.paths.get((launcher, game))
+            raise ValueError("启动器登记渠道已改变，请检查安装")
+        key = launcher, game
+        current = self.paths.get(key)
         # 搜索可展示旧版默认目录候选，但不能据此覆盖现有实例。
-        if not current or current == path or not usable_client(current, channel):
-            if not path.anchor or not Path(path.anchor).is_dir():
-                raise ClientUnavailable(launcher, "原游戏磁盘不可用，请检查安装")
-            raise ClientUnavailable(
-                launcher, "启动器未确认可用的游戏客户端，请检查安装"
-            )
+        if not current:
+            raise ValueError("启动器未确认该游戏的安装目录，请检查安装")
         return self.check(current, launcher, channel)
 
     def _other_registration(self, launcher: Path, game: str) -> bool:
@@ -436,27 +395,34 @@ class Catalog:
             return Installation(path, None, channel)
         owner = owners[0] if owners else _owner(path)
         launcher = launcher_entry(launcher) if launcher else owner
-        if not launcher or (owner != launcher and (owner or owners)):
+        if launcher and channel in ("TapTap", "Epic"):
+            # 平台客户端管理的安装：渠道由实例选定，启动器目录独立于渠道登记。
+            if not launcher.is_file():
+                raise ValueError("请选择已安装的鹰角平台启动器 Launcher.exe")
+        elif not launcher or (owner != launcher and (owner or owners)):
             raise ValueError("无法确认该客户端与鹰角启动器属于同一安装")
         if launcher in self.entries:
             detected = self.entries[launcher]
             if detected is None:
                 raise ValueError("同一鹰角启动器登记了多个发行渠道，请检查安装")
-            if channel is not None and channel != detected:
+            if channel is not None and channel != detected and channel not in ("TapTap", "Epic"):
                 raise ValueError(f"启动器登记渠道为 {detected}，请检查发行渠道")
-            channel = detected
-        else:
+            channel = detected if channel not in ("TapTap", "Epic") else channel
+        elif channel not in ("TapTap", "Epic"):
             raise ValueError("未找到该鹰角启动器的安装登记，请检查启动器路径和发行渠道")
-        if channel == "Bilibili" and game != self.bili_games[launcher]:
+        if channel == "Bilibili" and game != self.bili_games.get(launcher):
             raise ValueError("B 服安装登记与游戏不匹配，请选择对应的启动器")
-        if channel in ("TapTap", "Epic") and (
-            game != "endfield"
-            or self.paths.get((launcher, game)) != path
-            or list(self.entries.values()).count(channel) != 1
-        ):
-            raise ValueError(
-                f"无法确认 {channel} 的游戏安装目录，请先从平台打开启动器再重新搜索"
-            )
+        if channel in ("TapTap", "Epic"):
+            if game != "endfield":
+                raise ValueError("该渠道仅发行终末地客户端")
+            # 平台客户端由独立安装根管理，游戏可被放到自定义位置。
+            # 实例明确选定的渠道与启动器即可，路径由配置或用户选择给出。
+            if self.paths.get((launcher, game), path) != path and (
+                (launcher, game) not in self.paths
+                and self._other_registration(launcher, game)
+            ):
+                raise ValueError("客户端与启动器记录的游戏安装目录不一致，请重新搜索")
+            return Installation(path, launcher, channel)
         if self.paths.get((launcher, game), path) != path or (
             (launcher, game) not in self.paths
             and self._other_registration(launcher, game)
@@ -508,22 +474,118 @@ def installation(
 def check_launcher(launcher: Path, channel: Channel) -> LauncherInstallation:
     catalog = Catalog()
     title = LAUNCHERS[channel].title
-    if not title or catalog.entries.get(launcher) != channel:
-        raise ValueError("启动器与登记渠道不匹配，请检查安装")
+    if not title:
+        raise ValueError("该渠道没有可直接管理的鹰角启动器")
+    if channel not in ("TapTap", "Epic"):
+        if catalog.entries.get(launcher) != channel:
+            raise ValueError("启动器与登记渠道不匹配，请检查安装")
+    elif launcher not in catalog.entries and not launcher.is_file():
+        raise ValueError("请选择已安装的鹰角平台启动器 Launcher.exe")
     verify(launcher, channel)
-    if channel == "Bilibili" and catalog.bili_games[launcher] == "arknights":
+    if channel == "Bilibili" and catalog.bili_games.get(launcher) == "arknights":
         title = "明日方舟"
     return LauncherInstallation(launcher, channel, title)
 
 
+class ClientUnavailable(ValueError):
+    """客户端文件不可用（不存在、非普通文件、校验失败）：设备应被清理。"""
+
+
+def _file_problem(path: Path) -> str | None:
+    """返回客户端不可用的原因；可用时返回 None。不启动游戏。"""
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        return "游戏客户端不存在"
+    except OSError as exc:
+        return f"游戏客户端无法读取：{type(exc).__name__}"
+    if not stat.S_ISREG(mode):
+        return "游戏客户端路径不是普通文件"
+    return None
+
+
+def _launcher_root(launcher: Path | None) -> Path | None:
+    if launcher is None:
+        return None
+    return launcher.parent if launcher.name.lower() == "launcher.exe" else launcher
+
+
+def _site_for(channel: Channel, game: str, config_id: str | None, launcher: Path | None):
+    """选出与实例对应的配置站点。读配置前完成，不猜渠道。"""
+    sites = iter_sites()
+    if config_id:
+        for site in sites:
+            if site.launcher_id.casefold() == config_id.casefold():
+                return site
+        return None
+    root = _launcher_root(launcher)
+    for site in sites:
+        ch = site_channel(site)
+        if ch == channel:
+            if channel != "Bilibili":
+                return site
+            reading = read_site(site)
+            if reading.status == "ok" and game in reading.games:
+                return site
+    if channel not in ("TapTap", "Epic"):
+        return None
+    # 平台渠道：用已登记的启动器安装根或平台标记匹配站点
+    for site in sites:
+        reading = read_site(site)
+        if reading.status != "ok":
+            continue
+        for client in reading.games.values():
+            found_root = installation_root(client)
+            if found_root is not None and root is not None and found_root == root:
+                return site
+        if channel == "TapTap":
+            for client in reading.games.values():
+                for p in client.parents:
+                    if (p / ".taptap").is_dir():
+                        if root is None or p == root:
+                            return site
+                        break
+    return None
+
+
+def resolve_installed(
+    launcher: Path | None,
+    channel: Channel,
+    game: str,
+    config_id: str | None = None,
+) -> Installation | None:
+    """读取对应配置，返回该游戏的当前安装位置。
+
+    - 配置可读且含该游戏：返回 Installation（路径即使文件缺失也返回，交给调用方判定）
+    - 配置读不出：抛 ValueError（保留设备）
+    - 没有对应配置/没有该游戏记录：返回 None
+    """
+    site = _site_for(channel, game, config_id, launcher)
+    if site is None:
+        return None
+    reading = read_site(site)
+    if reading.status != "ok":
+        raise ValueError(f"启动器配置暂时无法读取：{reading.detail}")
+    client = reading.games.get(game)
+    if client is None:
+        return None
+    return Installation(client, launcher, channel, site.launcher_id)
+
+def client_problem(path: Path) -> str | None:
+    """客户端文件不可用的原因；可用时返回 None。只查文件，不启动游戏。"""
+    return _file_problem(path)
+
+
 def current_client(path: Path, launcher: Path | None, channel: Channel) -> Installation:
-    if not usable_client(path, channel):
-        target = Catalog().missing_client(path, launcher, channel)
-        target.verify_files()
-        return target
+    """刷新/操作前核对客户端。文件层不可用抛 ClientUnavailable；
+    启动器配置或归属无法确认时抛普通 ValueError（保留设备）。"""
+    problem = _file_problem(path)
+    if problem is not None:
+        raise ClientUnavailable(problem)
     if not launcher and channel != "Steam":
         # 宿主旧档只保留客户端和渠道，首次能确认归属时补齐绑定。
         return installation(path, None, channel)
+    verify(path, channel)
     return Installation(path, launcher, channel)
 
 

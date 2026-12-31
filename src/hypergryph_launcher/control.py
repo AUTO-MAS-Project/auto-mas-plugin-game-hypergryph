@@ -32,10 +32,12 @@ from .installation import (
     Catalog,
     ClientUnavailable,
     Installation,
+    check_launcher,
     current_client,
     discover_installations,
     installation,
-    usable_client,
+    client_problem,
+    resolve_installed,
 )
 from .schema import CLIENT_FIELDS, CLIENT_TITLES, EndfieldDevice, EndfieldGame
 
@@ -208,6 +210,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
             target = await asyncio.to_thread(
                 installation, client.path, info.launcher_path, info.channel
             )
+
             self._maintenance_source = (target.launcher, target.channel)
             update = {"device": client.index, "state": "running"}
             self._maintenance = {"update": update, "progress": {"phase": "starting"}}
@@ -266,10 +269,18 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
         if not info.launcher_path:
             return []
 
-        def discover(entry, channel):
-            return list(Catalog().installed(entry, channel, missing=missing))
+        def discover(entry, channel, games):
+            found = []
+            for game in games:
+                target = resolve_installed(entry, channel, game)
+                if target is not None:
+                    target.verify_files()
+                    found.append(target)
+            return found
 
-        return await asyncio.to_thread(discover, info.launcher_path, info.channel)
+        return await asyncio.to_thread(
+            discover, info.launcher_path, info.channel, set(missing)
+        )
 
     async def _discover_devices(self, errors):
         info = self.config.info
@@ -291,10 +302,9 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 if target := found.get(client.game):
                     await client.refresh(target=target)
                 elif client.previous_path:
-                    await client.remove_unavailable(info.launcher_path)
+                    await client.check_uninstall()
             except _CLIENT_ERRORS as exc:
                 errors.append(exc)
-
     async def refresh(self):
         async with self.operation_scope(self._operation):
             # 先处理已有路径的移动和卸载；旧档可在此补齐启动器，再枚举新安装的游戏。
@@ -395,67 +405,115 @@ class _Client:
         info = self.config.info
         path = Path(self.saved_path).resolve() if self.saved_path else None
         try:
-            if path:
-                target = await asyncio.to_thread(
-                    current_client, path, info.launcher_path, info.channel
+            candidate = target
+            if candidate is None and info.launcher_path and info.channel != "Steam":
+                # 主动重读启动器配置：旧文件存在也跟随最新位置。
+                candidate = await asyncio.to_thread(
+                    resolve_installed,
+                    info.launcher_path,
+                    info.channel,
+                    self.game,
+                    getattr(info, "config_id", None),
                 )
-            elif target is None:
-                # 清空路径表示恢复自动识别。操作已有设备时也只找同一启动器下的同一款游戏。
+                if candidate is None and path is not None:
+                    # 配置没有该游戏记录：旧文件还在就保留，否则不可用
+                    if await asyncio.to_thread(client_problem, path) is not None:
+                        raise ClientUnavailable("启动器未记录该游戏，且原客户端不存在")
+                    candidate = Installation(path, info.launcher_path, info.channel,
+                                             getattr(info, "config_id", None))
+            if candidate is None and path is not None:
+                if not info.launcher_path and info.channel != "Steam":
+                    # 宿主旧档只保留客户端与渠道：首次确认所属安装并补齐绑定
+                    candidate = await asyncio.to_thread(
+                        current_client, path, None, info.channel
+                    )
+                else:
+                    problem = await asyncio.to_thread(client_problem, path)
+                    if problem is not None:
+                        raise ClientUnavailable(problem)
+                    candidate = Installation(path, info.launcher_path, info.channel,
+                                             getattr(info, "config_id", None))
+            if candidate is None:
                 found = await self.owner._installed({self.game})
                 if not found:
                     raise ValueError(
                         f"启动器未确认{CLIENT_TITLES[self.index]}的安装目录"
                     )
-                target = found[0]
+                candidate = found[0]
+            problem = await asyncio.to_thread(client_problem, candidate.client)
+            if problem is not None:
+                raise ClientUnavailable(problem)
+        except ClientUnavailable:
+            raise
         except (OSError, ValueError, subprocess.TimeoutExpired):
             # 另一台设备的路径暂不可读，可以等订阅具体设备时复查。
             # 已识别到新位置后的归属冲突必须在下发分身快照之前拦截。
             if defer_missing:
                 return
             raise
-        current = target.client
+        current = candidate.client
         previous = self._resolved or path or self.previous_path
         if previous and previous != current:
-            with acquire(previous):
-                if await asyncio.to_thread(identify, previous):
-                    raise RuntimeError("原目录的游戏仍在运行，请先退出再刷新")
-                old = Display(previous, info.channel)
-                if old.pending:
-                    try:
-                        old.restore()
-                    finally:
-                        old.release()
-        if current != path or target.launcher != info.launcher_path:
+            old = Display(previous, info.channel)
+            if old.pending:
+                guard = acquire(previous)
+                try:
+                    if await asyncio.to_thread(identify, previous):
+                        raise RuntimeError("原目录的游戏仍在运行，请先退出再刷新")
+                    old.restore()
+                finally:
+                    old.release()
+                    guard.close()
+        if (current != path or candidate.launcher != info.launcher_path
+                or candidate.config_id != getattr(info, "config_id", None)):
             # 只允许接管已通过配置校验的目标。锁前未能写回的路径不能在分身绕过校验。
             if self.config.is_locked:
                 raise ValueError("设备安装位置已变更，当前托管结束后请重试")
-            await self.config.save_location(target)
+            await self.config.save_location(candidate)
         self._resolved = current
-
-    async def remove_unavailable(self, launcher):
-        """仅刷新时移除失效设备。持有订阅、正在启动或仍有进程时保留原身份。"""
-        entry = self.config
-        if (
-            self.index not in entry.devices
-            or entry.is_locked
-            or self._held
-            or self._late()
-        ):
-            return
-        device = entry.devices[self.index]
-        if self.owner.device_usage(device.uid) is not None or device.is_locked:
-            return
+    async def check_uninstall(self):
+        """客户端文件不可用时，按当前实际位置核对并清理；配置读不出不清理。"""
+        info = self.config.info
         path = self.saved_path or self.previous_path
         if not path:
             return
-        guard = acquire(path)
+        found = None
+        if info.launcher_path and info.channel != "Steam":
+            try:
+                found = await asyncio.to_thread(
+                    resolve_installed, info.launcher_path, info.channel, self.game, getattr(info, 'config_id', None)
+                )
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                # 配置读不出：保留设备，把读取失败告知用户
+                raise ValueError("启动器配置读取出错，已保留设备") from exc
+        if found is not None:
+            await self._resolve(target=found)
+            return
+        problem = await asyncio.to_thread(client_problem, path)
+        if problem is None:
+            return
+        await self._remove_uninstalled(reason=problem)
+
+    async def _remove_uninstalled(self, launcher=None, *, reason=""):
+        entry = self.config
+        if self.index not in entry.devices:
+            return
+        # 保护条件：有引用、被锁、已订阅、启动过渡期都拒绝删除并报错
+        if entry.is_locked or self._held or self._late():
+            raise ValueError("设备正被使用，无法移除，请在释放后重试")
+        device = entry.devices[self.index]
+        if self.owner.device_usage(device.uid) is not None or device.is_locked:
+            raise ValueError("设备正被其他托管占用，无法移除")
+        path = self.saved_path or self.previous_path
+        if path:
+            guard = acquire(path)
+        else:
+            guard = None
         try:
-            if await asyncio.to_thread(usable_client, path, entry.info.channel):
-                return
-            if await asyncio.to_thread(identify, path):
-                return
-            old = Display(path, entry.info.channel)
-            if old.pending:
+            if path and await asyncio.to_thread(identify, path):
+                raise ValueError("游戏仍在运行，无法移除设备")
+            old = Display(path, entry.info.channel) if path else None
+            if old is not None and old.pending:
                 try:
                     old.restore()
                 finally:
@@ -463,8 +521,7 @@ class _Client:
             async with config_manager.transaction():
                 entry.devices.remove(device.uid)
                 await entry.devices.commit()
-                if launcher and not entry.info.launcher_path:
-                    # 仅有旧版默认客户端路径的配置，卸载后仍可管理同一启动器的另一款游戏。
+                if not entry.info.launcher_path and launcher:
                     await entry.update(
                         EndfieldGame.model_validate(
                             {
@@ -477,8 +534,8 @@ class _Client:
                     )
             self._resolved = self._display = self._target = None
         finally:
-            guard.close()
-
+            if guard is not None:
+                guard.close()
     async def ensure_device(self):
         devices = self.config.devices
         title = CLIENT_TITLES[self.index]
@@ -514,8 +571,8 @@ class _Client:
     async def refresh(self, *, target=None):
         try:
             await self._resolve(target=target)
-        except ClientUnavailable as exc:
-            await self.remove_unavailable(exc.launcher)
+        except ClientUnavailable:
+            await self.check_uninstall()
             return
         if (
             await self._sync()

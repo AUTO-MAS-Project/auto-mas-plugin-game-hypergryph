@@ -54,7 +54,7 @@ class EndfieldDevice(GameDeviceEntry):
         index: Annotated[StrictStr, ui(visibility=UiVisibility.DISABLE)] = Field(
             default="client", description="客户端设备编号"
         )
-        # 清空后仅供复查旧客户端和恢复原显示设置，不能拿来启动游戏。
+        # 清空后仅供核对卸载记录和恢复原显示设置，不能拿来启动游戏。
         previous_path: Annotated[ClientExecutable, ui(visibility=UiVisibility.HIDE)] = (
             None
         )
@@ -117,6 +117,10 @@ class EndfieldGame(GameEntry):
         # 分开记录路径。保留原字段供宿主升级、分身快照和旧版 MaaEnd 使用。
         path: ClientPath = Field(default=None, description="终末地客户端")
         arknights_path: ClientPath = Field(default=None, description="明日方舟客户端")
+        # 确定的启动器配置目录标识（32 位十六进制），用于再次刷新时读取同一份配置。
+        config_id: Annotated[str | None, ui(visibility=UiVisibility.HIDE)] = Field(
+            default=None, description="启动器配置标识"
+        )
 
         @field_validator("path")
         @classmethod
@@ -182,6 +186,8 @@ class EndfieldGame(GameEntry):
         fields = {field: target.client}
         if target.launcher and not self.info.launcher_path:
             fields["launcher_path"] = target.launcher
+        if target.config_id and target.config_id != self.info.config_id:
+            fields["config_id"] = target.config_id
         change = type(self).model_validate({"info": fields})
         if getattr(change.info, field) != target.client:
             raise ValueError("新游戏目录不符合路径要求")
@@ -194,7 +200,7 @@ class EndfieldGame(GameEntry):
                     change, exclude=self.uid
                 ):
                     raise ValueError("新目录已由其他游戏实例使用")
-                await self.update(change)
+                await self.update(change, check_visibility=False)
         finally:
             await self.unlock(ticket)
 
@@ -236,6 +242,13 @@ async def check_path_change(sender, event):
         event.field in ("path", "arknights_path", "launcher_path", "channel")
         and event.value != event.old_value
     ):
+        if (
+            event.field == "channel"
+            and event.old_value is not None
+            and event.value != event.old_value
+        ):
+            # 渠道与已确认的安装/配置绑定，已创建的实例不能换渠道。
+            raise ValueError("发行渠道已确定，不能直接更改；请重新添加游戏")
         await sender.check_installation(event.field)
         for index, field in CLIENT_FIELDS.items():
             if event.field == field and index in sender.devices:
