@@ -8,4 +8,8 @@
 
 仅支持能确认所属安装和窗口的交互式 Windows 会话。首次登录、协议与未知弹窗需要手动处理。启动器仍在运行时请勿移动安装目录。显示设置待恢复期间请保留本机用户数据。
 
-移植来源与范围见源码开头，许可见 LICENSE。开发候选，尚未发布。
+移植来源与范围见源码开头，许可见 LICENSE。
+
+## 更新日志
+
+历次发行见 [CHANGELOG.md](CHANGELOG.md)。普通 PR 的用户可见改动写在 [changelog.d](changelog.d/README.md)。发版 PR 同步目标分支后提升版本、运行 `python scripts/changelog.py collect`，并由维护者打 `release` 标签。标签只校验日志，不触发发版；原有标签发布流程不变。
