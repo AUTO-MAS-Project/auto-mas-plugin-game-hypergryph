@@ -26,6 +26,7 @@ from auto_mas_core import (
     ui_visibility,
     virtual_field,
 )
+from auto_mas_core import __version__ as sdk_version
 from auto_mas_core.host.core import GameManager
 from pydantic import Field, StrictStr, field_validator
 
@@ -148,6 +149,37 @@ class EndfieldGame(GameEntry):
         EndfieldDevice, collection_type=DualKeyCollection
     )
 
+    # 已发行 b4/b5 的设备菜单只渲染固定动作。提高最低宿主版本后移除这两个转发入口。
+    if sdk_version.partition(".dev")[0] in {"5.10.0b4", "5.10.0b5"}:
+
+        class Action(GameEntry.Action):
+            update_game: Trigger = trigger(timeout=8400, description="更新终末地")
+            update_arknights: Trigger = trigger(
+                timeout=8400, description="更新明日方舟"
+            )
+
+        action: Annotated[Action, ui(visibility=lambda entry: entry._vis_actions())] = (
+            Field(default_factory=Action)
+        )
+
+        @ui_visibility("action.update_game")
+        def _legacy_endfield(self) -> UiVisibility:
+            device = self.devices.get("client")
+            return device._update_visibility() if device else UiVisibility.HIDE
+
+        @ui_visibility("action.update_arknights")
+        def _legacy_arknights(self) -> UiVisibility:
+            device = self.devices.get("arknights")
+            return device._update_visibility() if device else UiVisibility.HIDE
+
+        @trigger_field("action.update_game")
+        async def update_game(self) -> None:
+            await self.devices["client"].update_game()
+
+        @trigger_field("action.update_arknights")
+        async def update_arknights(self) -> None:
+            await self.devices["arknights"].update_game()
+
     async def check_installation(self, changed=None) -> None:
         # 暂存值只对提交任务可见。先在本任务取值再在线程里检查安装。
         info = self.info
@@ -160,11 +192,13 @@ class EndfieldGame(GameEntry):
             path = getattr(info, field)
             if path:
                 target = await asyncio.to_thread(
-                    installation, path, launcher, info.channel
+                    installation, path, launcher, info.channel, info.config_id
                 )
                 launcher = target.launcher
         if launcher and not (info.path or info.arknights_path):
-            await asyncio.to_thread(check_launcher, launcher, info.channel)
+            await asyncio.to_thread(
+                check_launcher, launcher, info.channel, info.config_id
+            )
         if self.parent is not None:
             for other in self.parent.values():
                 if not isinstance(other, EndfieldGame) or other.uid == self.uid:

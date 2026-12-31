@@ -16,6 +16,7 @@ from auto_mas_core import (
     DeviceSubscribeError,
     config_manager,
 )
+from auto_mas_core import __version__ as sdk_version
 from auto_mas_core.host.core import GameManager
 
 from hypergryph_launcher import control, display, launcher
@@ -1147,3 +1148,44 @@ def test_display_region_isolated_between_cn_and_global(files, monkeypatch):
     finally:
         cn.release()
         global_game.release()
+
+
+async def test_manual_updates_available_on_supported_hosts(files, monkeypatch):
+    entry, _, client = files
+    ark = client.with_name("Arknights.exe")
+    ark.touch()
+    game = EndfieldGame.build(
+        payload={
+            "info": {
+                "launcher_path": str(entry),
+                "path": str(client),
+                "arknights_path": str(ark),
+            }
+        }
+    )
+    await game.activate()
+    ctrl = GameManager.create_control(
+        config=game, control_class=control.EndfieldControl
+    )
+    await ctrl.ensure_devices()
+    update = AsyncMock()
+    monkeypatch.setattr(ctrl, "update_game", update)
+    legacy = sdk_version.startswith(("5.10.0b4", "5.10.0b5"))
+    available = {hint["field"] for hint in game._get_ui_hints()["action"]}
+    for index, field in (("client", "update_game"), ("arknights", "update_arknights")):
+        assert (field in available) == legacy
+        device = game.devices[index]
+        if legacy:
+            await getattr(game, field)()
+        else:
+            assert any(
+                hint["field"] == "update_game"
+                for hint in device._get_ui_hints()["action"]
+            )
+            await device.update_game()
+        update.assert_awaited_once_with(device.uid, ticket=TRIGGER_TICKET)
+        update.reset_mock()
+    monkeypatch.setattr(ctrl, "can_update_game", lambda _: False)
+    assert not any(
+        hint["field"].startswith("update_") for hint in game._get_ui_hints()["action"]
+    )

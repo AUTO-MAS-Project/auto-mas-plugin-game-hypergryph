@@ -21,7 +21,6 @@
 #   以及由维护者提供的通用解析器源码：只读、仅消费配置数据。
 #   2026-12-31  OpenAI Codex  将解析器以独立模块形式纳入插件；
 #   AES-128-CFB128 改用 core 已提供的 pycryptodome，去除外部 cryptography 依赖。
-#!/usr/bin/env python3
 """MMKV encrypted-config offline reader.
 
 Public, read-only parser for an encrypted MMKV config_cache pair.
@@ -30,6 +29,7 @@ AES-128-CFB128, and decodes the MMKV record stream.
 
 The default output is a redacted aggregate summary.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -67,17 +67,26 @@ def read_reg_guid_from_winreg() -> str:
 
     found: list[str] = []
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_BASE, 0, winreg.KEY_READ) as root:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_BASE, 0, winreg.KEY_READ
+        ) as root:
             for i in range(winreg.QueryInfoKey(root)[0]):
                 sub = winreg.EnumKey(root, i)
                 try:
                     with winreg.OpenKey(
-                        winreg.HKEY_CURRENT_USER, REG_BASE + "\\" + sub, 0, winreg.KEY_READ
+                        winreg.HKEY_CURRENT_USER,
+                        REG_BASE + "\\" + sub,
+                        0,
+                        winreg.KEY_READ,
                     ) as key:
                         value, value_type = winreg.QueryValueEx(key, "REG_GUID")
                 except FileNotFoundError:
                     continue
-                if value_type == winreg.REG_SZ and isinstance(value, str) and len(value) == 36:
+                if (
+                    value_type == winreg.REG_SZ
+                    and isinstance(value, str)
+                    and len(value) == 36
+                ):
                     found.append(value)
     except FileNotFoundError as exc:
         raise ConfigError("找不到注册表中的启动器配置项") from exc
@@ -230,14 +239,15 @@ def decode_mmkv_string(value: bytes) -> str | None:
             text = payload.decode("utf-16le")
         except UnicodeDecodeError:
             return None
-        if text.endswith("\x00"):
-            text = text[:-1]
+        text = text.removesuffix("\x00")
         if all(ch.isprintable() or ch in "\r\n\t" for ch in text):
             return text
     return None
 
 
-def read_and_parse(config_dir: str | os.PathLike[str] | None = None, *, guid: str | None = None) -> dict:
+def read_and_parse(
+    config_dir: str | os.PathLike[str] | None = None, *, guid: str | None = None
+) -> dict:
     """Read a config directory and return decrypted state."""
     config_path = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG_DIR
     data_path = config_path / "config_cache"
@@ -280,7 +290,10 @@ def summarize(state: dict) -> dict:
     fields = state["fields"]
     path_fields = []
     for name, item in fields.items():
-        if name.startswith("game_install_path_") and len(name) == len("game_install_path_") + 32:
+        if (
+            name.startswith("game_install_path_")
+            and len(name) == len("game_install_path_") + 32
+        ):
             text = item["text"]
             path_fields.append(
                 {
@@ -288,7 +301,10 @@ def summarize(state: dict) -> dict:
                     "is_string": text is not None,
                     "text_len": len(text) if text else 0,
                     "drive_path": bool(
-                        text and len(text) > 2 and text[1] == ":" and ("\\" in text or "/" in text)
+                        text
+                        and len(text) > 2
+                        and text[1] == ":"
+                        and ("\\" in text or "/" in text)
                     ),
                 }
             )
@@ -307,8 +323,12 @@ def summarize(state: dict) -> dict:
         "record_count": len(state["records"]),
         "unique_key_count": len(state["effective"]),
         "duplicate_key_count": sum(1 for value in counts.values() if value > 1),
-        "string_value_count": sum(1 for item in fields.values() if item["text"] is not None),
-        "binary_value_count": sum(1 for item in fields.values() if item["text"] is None),
+        "string_value_count": sum(
+            1 for item in fields.values() if item["text"] is not None
+        ),
+        "binary_value_count": sum(
+            1 for item in fields.values() if item["text"] is None
+        ),
         "has_downloaded_game_list": dl is not None,
         "downloaded_game_list_items": len(dl_text.split(",")) if dl_text else 0,
         "game_install_path_count": len(path_fields),
@@ -332,8 +352,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reg-guid", help="36 字符 REG_GUID；避免在共享终端直接传入")
     parser.add_argument("--check", action="store_true", help="输出脱敏摘要（默认）")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出脱敏摘要")
-    parser.add_argument("--reveal-values", action="store_true", help="输出解析后的真实字段值（含本地路径）")
-    parser.add_argument("--dump", action="store_true", help="输出解密明文流的十六进制（含全部数据）")
+    parser.add_argument(
+        "--reveal-values",
+        action="store_true",
+        help="输出解析后的真实字段值（含本地路径）",
+    )
+    parser.add_argument(
+        "--dump", action="store_true", help="输出解密明文流的十六进制（含全部数据）"
+    )
     args = parser.parse_args(argv)
     try:
         guid = args.reg_guid
@@ -358,7 +384,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
     except OSError as exc:
-        print(json.dumps({"ok": False, "error": "读取失败：" + type(exc).__name__}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": False, "error": "读取失败：" + type(exc).__name__},
+                ensure_ascii=False,
+            )
+        )
         return 3
 
 

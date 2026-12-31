@@ -14,9 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import _config_reader as reader
+from .profiles import CLIENTS, local_path
 
-CLIENTS = {"endfield": "Endfield.exe", "arknights": "Arknights.exe"}
-BILI_ARK = "Ae1Pa3Oi2PRHpLAP"
 _LAUNCHER_ID = re.compile(r"[0-9a-fA-F]{32}")
 _PATH_FIELD = re.compile(r"game_install_path_([0-9a-fA-F]{32})")
 
@@ -26,11 +25,14 @@ _VENDORS = (
 )
 
 # 卸载项键名与配置目录名一致，用于确定站点的渠道。
-# Epic 与 TapTap 不在其中：Epic 由平台清单、TapTap 由实例 channel 确定。
+# Epic 与 TapTap 不在其中，分别核对平台清单和安装标记。
+BILI_SITES = {
+    "d957df99efbdf610162fd47c00ceaba7": "endfield",
+    "cd5f2928d31d2a8b61a2cc1dc895e9d2": "arknights",
+}
 _SITE_CHANNELS = {
     "33a0a6296a20400d503c59ac0fd6341e": "CN",
-    "d957df99efbdf610162fd47c00ceaba7": "Bilibili",   # 终末地 B 服
-    "cd5f2928d31d2a8b61a2cc1dc895e9d2": "Bilibili",   # 明日方舟 B 服
+    **dict.fromkeys(BILI_SITES, "Bilibili"),
     "d9f71f86325c5b9733268efda40413c8": "Global",
 }
 
@@ -50,9 +52,12 @@ class SiteReading:
     """一次配置读取的结果。status 区分可读与不可读。"""
 
     site: LauncherSite
-    status: str                             # "ok" | "unreadable"
+    status: str  # "ok" | "unreadable"
     games: dict[str, Path] = field(default_factory=dict)
     detail: str = ""
+    # 有安装字段但无法唯一识别时，不得把未识别的位置当作空配置。
+    unresolved: bool = False
+    conflicts: frozenset[str] = frozenset()
 
 
 def _reg_guid(site: LauncherSite) -> str | None:
@@ -106,37 +111,51 @@ def iter_sites() -> list[LauncherSite]:
     return sites
 
 
-def _games_from_text(text: str) -> str | None:
-    lowered = text.casefold()
-    if "endfield" in lowered:
-        return "endfield"
-    if "arknights" in lowered:
-        return "arknights"
-    return None
-
-
 def read_site(site: LauncherSite) -> SiteReading:
-    """读取一个配置目录，返回该站点登记的游戏安装目录。"""
+    """只核对安装目录首层的客户端，目录名和字段后缀都不表示游戏身份。"""
     guid = _reg_guid(site)
     if guid is None:
         return SiteReading(site, "unreadable", detail="找不到该启动器的 REG_GUID")
     try:
-        state = reader.read_and_parse(site.config_dir, guid=guid)
-        fields = state["fields"]
-        games: dict[str, Path] = {}
-        for name, item in fields.items():
-            if not _PATH_FIELD.fullmatch(name):
-                continue
-            text = item.get("text")
-            if not text:
-                continue
-            game = _games_from_text(text)
-            if game is None:
-                continue
-            games[game] = Path(text) / CLIENTS[game]
-        return SiteReading(site, "ok", games=games)
-    except Exception as exc:  # 读取失败不是卸载
+        fields = reader.read_and_parse(site.config_dir, guid=guid)["fields"]
+    except (reader.ConfigError, OSError, ValueError, KeyError, TypeError) as exc:
         return SiteReading(site, "unreadable", detail=str(exc))
+
+    if not isinstance(fields, dict):
+        return SiteReading(site, "unreadable", detail="启动器配置字段格式不正确")
+    games: dict[str, Path] = {}
+    conflicts: set[str] = set()
+    unresolved = False
+    for name, item in fields.items():
+        if not isinstance(name, str) or not _PATH_FIELD.fullmatch(name):
+            continue
+        text = item.get("text") if isinstance(item, dict) else None
+        folder = local_path(text) if isinstance(text, str) else None
+        if folder is None:
+            unresolved = True
+            continue
+        try:
+            matches = [
+                (game, folder / exe)
+                for game, exe in CLIENTS.items()
+                if (folder / exe).is_file()
+            ]
+        except OSError:
+            unresolved = True
+            continue
+        if len(matches) != 1:
+            # 同目录双客户端也不能凭枚举次序选择。其他明确的目录仍可独立使用。
+            unresolved = True
+            continue
+        game, path = matches[0]
+        if game in games and games[game] != path:
+            conflicts.add(game)
+        games[game] = path
+    for game in conflicts:
+        del games[game]
+    return SiteReading(
+        site, "ok", games, unresolved=unresolved, conflicts=frozenset(conflicts)
+    )
 
 
 def read_sites() -> list[SiteReading]:
