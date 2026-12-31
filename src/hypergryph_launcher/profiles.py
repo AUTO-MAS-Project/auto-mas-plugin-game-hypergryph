@@ -108,7 +108,6 @@ def _records(file: Path, stamp: int, size: int):
     changes = {}
     reads = {}
     last_folder = {}
-    uninstalled = {}
     pending = {}
     taptap = False
     # 1.7.x 的单个文件约 20 MB。只缓存解析结果，不缓存日志内容。
@@ -127,7 +126,6 @@ def _records(file: Path, stamp: int, size: int):
                 for uid, previous in last_folder.items():
                     if folder and previous == folder:
                         changes[uid] = ""
-                        uninstalled[uid] = folder
         elif line.startswith("clgu leave "):
             # 同一线程的本次读取成功并返回已知的程序名，才能作为目录依据。
             raw = pending.pop(thread, "")
@@ -145,7 +143,6 @@ def _records(file: Path, stamp: int, size: int):
                         changes.pop(uid)
                     if uid not in changes:
                         last_folder[uid] = local_path(raw)
-                        uninstalled.pop(uid, None)
         elif line.startswith("cgv enter "):
             taptap = "bCn_Taptap:true" in line
         elif change := (
@@ -155,26 +152,22 @@ def _records(file: Path, stamp: int, size: int):
             changes[uid] = raw
             if raw:
                 last_folder[uid] = local_path(raw)
-                uninstalled.pop(uid, None)
-    return projects, changes, reads, taptap, uninstalled
+    return projects, changes, reads, taptap
 
 
 def game_paths(
     profile: Profile, *, single: bool = False
-) -> tuple[dict[str, Path | None], bool, dict[str, Path]]:
+) -> tuple[dict[str, Path | None], bool]:
     """变更通知优先于读取探测。空值也生效，不能复活已移走的旧副本。"""
     projects = {}
     changes = {}
     reads = {}
-    uninstalled = {}
     taptap = False
     for i in range(11):
         file = profile.logs / (f"games.{i}.log" if i else "games.log")
         try:
             stat = file.stat()
-            names, moves, found, tap, deleted = _records(
-                file, stat.st_mtime_ns, stat.st_size
-            )
+            names, moves, found, tap = _records(file, stat.st_mtime_ns, stat.st_size)
         except OSError:
             continue
         taptap |= tap
@@ -184,8 +177,6 @@ def game_paths(
         for uid, raw in moves.items():
             if uid not in reads and uid not in changes:
                 changes[uid] = raw
-                if uid in deleted:
-                    uninstalled[uid] = deleted[uid]
         for uid, value in found.items():
             if uid not in changes:
                 reads.setdefault(uid, value)
@@ -195,7 +186,6 @@ def game_paths(
             break
 
     result = {}
-    removed = {}
     for uid, game in projects.items():
         if game not in CLIENTS:
             continue
@@ -207,10 +197,5 @@ def game_paths(
             continue
         folder = local_path(raw) if "\ufffd" not in raw else None
         client = folder / CLIENTS[game] if folder else None
-        # 只有未取消且能对应到原目录的卸载才清理设备。空路径也可能发生在移动中。
-        if uid in uninstalled and game not in result:
-            removed[game] = uninstalled[uid]
-        else:
-            removed.pop(game, None)
         result[game] = client if result.get(game, client) == client else None
-    return result, taptap, removed
+    return result, taptap

@@ -54,7 +54,7 @@ class EndfieldDevice(GameDeviceEntry):
         index: Annotated[StrictStr, ui(visibility=UiVisibility.DISABLE)] = Field(
             default="client", description="客户端设备编号"
         )
-        # 清空后仅供核对卸载记录和恢复原显示设置，不能拿来启动游戏。
+        # 清空后仅供复查旧客户端和恢复原显示设置，不能拿来启动游戏。
         previous_path: Annotated[ClientExecutable, ui(visibility=UiVisibility.HIDE)] = (
             None
         )

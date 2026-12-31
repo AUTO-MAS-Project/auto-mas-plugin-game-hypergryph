@@ -30,11 +30,12 @@ from auto_mas_core.utils import ProcessInfo, file_lock
 from .display import Display, validate
 from .installation import (
     Catalog,
-    GameUninstalled,
+    ClientUnavailable,
     Installation,
     current_client,
     discover_installations,
     installation,
+    usable_client,
 )
 from .schema import CLIENT_FIELDS, CLIENT_TITLES, EndfieldDevice, EndfieldGame
 
@@ -290,7 +291,7 @@ class EndfieldControl(GameControl[EndfieldGame, EndfieldDevice]):
                 if target := found.get(client.game):
                     await client.refresh(target=target)
                 elif client.previous_path:
-                    await client.check_uninstall()
+                    await client.remove_unavailable(info.launcher_path)
             except _CLIENT_ERRORS as exc:
                 errors.append(exc)
 
@@ -415,16 +416,15 @@ class _Client:
         current = target.client
         previous = self._resolved or path or self.previous_path
         if previous and previous != current:
-            old = Display(previous, info.channel)
-            if old.pending:
-                guard = acquire(previous)
-                try:
-                    if await asyncio.to_thread(identify, previous):
-                        raise RuntimeError("原目录的游戏仍在运行，请先退出再刷新")
-                    old.restore()
-                finally:
-                    old.release()
-                    guard.close()
+            with acquire(previous):
+                if await asyncio.to_thread(identify, previous):
+                    raise RuntimeError("原目录的游戏仍在运行，请先退出再刷新")
+                old = Display(previous, info.channel)
+                if old.pending:
+                    try:
+                        old.restore()
+                    finally:
+                        old.release()
         if current != path or target.launcher != info.launcher_path:
             # 只允许接管已通过配置校验的目标。锁前未能写回的路径不能在分身绕过校验。
             if self.config.is_locked:
@@ -432,17 +432,8 @@ class _Client:
             await self.config.save_location(target)
         self._resolved = current
 
-    async def check_uninstall(self):
-        # 清空路径后没有安装候选，仍按原位置核对明确卸载记录。旧路径不作为启动候选。
-        info = self.config.info
-        try:
-            await asyncio.to_thread(
-                current_client, self.previous_path, info.launcher_path, info.channel
-            )
-        except GameUninstalled as exc:
-            await self._remove_uninstalled(exc.launcher)
-
-    async def _remove_uninstalled(self, launcher):
+    async def remove_unavailable(self, launcher):
+        """仅刷新时移除失效设备。持有订阅、正在启动或仍有进程时保留原身份。"""
         entry = self.config
         if (
             self.index not in entry.devices
@@ -459,7 +450,9 @@ class _Client:
             return
         guard = acquire(path)
         try:
-            if path.is_file() or await asyncio.to_thread(identify, path):
+            if await asyncio.to_thread(usable_client, path, entry.info.channel):
+                return
+            if await asyncio.to_thread(identify, path):
                 return
             old = Display(path, entry.info.channel)
             if old.pending:
@@ -470,7 +463,7 @@ class _Client:
             async with config_manager.transaction():
                 entry.devices.remove(device.uid)
                 await entry.devices.commit()
-                if not entry.info.launcher_path:
+                if launcher and not entry.info.launcher_path:
                     # 仅有旧版默认客户端路径的配置，卸载后仍可管理同一启动器的另一款游戏。
                     await entry.update(
                         EndfieldGame.model_validate(
@@ -521,8 +514,8 @@ class _Client:
     async def refresh(self, *, target=None):
         try:
             await self._resolve(target=target)
-        except GameUninstalled as exc:
-            await self._remove_uninstalled(exc.launcher)
+        except ClientUnavailable as exc:
+            await self.remove_unavailable(exc.launcher)
             return
         if (
             await self._sync()

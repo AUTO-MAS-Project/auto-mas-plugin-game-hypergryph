@@ -553,45 +553,35 @@ async def test_external_path_only_binds_launcher_before_move(
     assert game.info.path == new and game.info.launcher_path == entry
 
 
-async def test_refresh_removes_only_confirmed_uninstall_and_can_rediscover(
+async def test_refresh_retains_running_or_locked_device_then_recovers_same_id(
     registered, tmp_path, monkeypatch
 ):
     entry, log = registered
     client = touch(tmp_path / "自定义目录/Arknights.exe")
-    history = project("arknights", ARK) + location(ARK, client.parent)
-    log.write_text(history, encoding="utf8")
     game = EndfieldGame.build(
         payload={"info": {"arknights_path": str(client), "launcher_path": str(entry)}}
     )
     await game.activate()
     ctrl = control.EndfieldControl(game)
-    monkeypatch.setattr(control, "identify", Mock(return_value=None))
+    running = Mock(return_value=None)
+    monkeypatch.setattr(control, "identify", running)
     await ctrl.refresh()
     uid = game.devices["arknights"].uid
     client.unlink()
-    for update in [
-        location(ARK, "relative"),
-        location(ARK, ""),
-        record(
-            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:true"
-        ),
-    ]:
-        log.write_text(history + update, encoding="utf8")
-        with pytest.raises(ValueError):
-            await ctrl.refresh()
+    running.return_value = (45, 1.0)
+    await ctrl.refresh()
+    assert game.devices["arknights"].uid == uid
+    running.return_value = None
+    lock = await game.lock_s()
+    try:
+        await ctrl.refresh()
         assert game.devices["arknights"].uid == uid
-    log.write_text(
-        history
-        + record(
-            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:false"
-        ),
-        encoding="utf8",
-    )
+    finally:
+        await game.unlock(lock)
     await ctrl.refresh()
     await ctrl.refresh()
     assert "arknights" not in game.devices and game.info.arknights_path == client
     new = touch(tmp_path / "重新安装/Arknights.exe")
-    # 卸载后重装不一定再发位置变化通知，后续成功读取的配置必须能撤销删除判定。
     with log.open("a", encoding="utf8") as out:
         out.write(record(f"clgu enter ReadGameConfig strGameInstallPath:{new.parent}"))
         out.write(
@@ -603,18 +593,11 @@ async def test_refresh_removes_only_confirmed_uninstall_and_can_rediscover(
     assert game.info.arknights_path == new
     assert game.devices["arknights"].uid == uid
 
-    # 相同游戏在原目录卸载的历史，不能删除新目录暂时缺文件的设备。
+    # 有目录但不是客户端时同样移除设备，不能改动磁盘上的同名目录。
     new.unlink()
-    log.write_text(
-        history
-        + record(
-            f"clgu leave UninstallGame strGameInstallPath:{client.parent}, strLauncherTempDir:temp, bCancelUninstall:false"
-        ),
-        encoding="utf8",
-    )
-    with pytest.raises(ValueError):
-        await ctrl.refresh()
-    assert game.info.arknights_path == new and game.devices["arknights"].uid == uid
+    new.mkdir()
+    await ctrl.refresh()
+    assert "arknights" not in game.devices and new.is_dir()
 
 
 def test_offline_volume_or_missing_metadata_never_adopts_residual(
@@ -747,7 +730,7 @@ async def test_arknights_never_uses_endfield_settings_or_launch(
     assert drive.await_args.args[0].client == ark
 
 
-def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
+async def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
     monkeypatch.setattr(platforms, "_epic_data", lambda: tmp_path)
     epic = touch(tmp_path / "Epic/EpicGamesLauncher/Data/Manifests/a.item")
     root = tmp_path / "Other/Launcher"
@@ -801,6 +784,21 @@ def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Steam"):
         install.installation(old, None, "Steam")
     assert install.installation(client, None, "Steam").client == client
+    # Steam 库移动可能留下旧副本，运行中的客户端退出前不能移交设备。
+    game = EndfieldGame.build(payload={"info": {"channel": "Steam", "path": str(old)}})
+    await game.activate()
+    ctrl = control.EndfieldControl(game)
+    await ctrl.ensure_devices()
+    uid = game.devices["client"].uid
+    monkeypatch.setattr(control, "identify", lambda p: (45, 1.0) if p == old else None)
+    with pytest.raises(RuntimeError, match="仍在运行"):
+        await ctrl.refresh()
+    assert game.info.path == old
+    monkeypatch.setattr(control, "identify", lambda p: None)
+    await ctrl.refresh()
+    assert (
+        old.is_file() and game.info.path == client and game.devices["client"].uid == uid
+    )
     acf.write_text('"appid" "999" "installdir" "custom name"', encoding="utf8")
     assert control._discover() == []
     with pytest.raises(ValueError, match="Steam"):
