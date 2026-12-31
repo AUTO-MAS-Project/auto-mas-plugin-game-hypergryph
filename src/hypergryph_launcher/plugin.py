@@ -9,7 +9,7 @@ from auto_mas_core.utils import get_logger
 
 from .control import EndfieldControl, search_installed
 from .installation import resolve_installation
-from .schema import GAME_TYPE_KEY, EndfieldDevice, EndfieldGame
+from .schema import GAME_TYPE_KEY, EndfieldDevice, EndfieldGame, check_path_change
 
 logger = get_logger("游戏适配")
 
@@ -39,6 +39,8 @@ class Plugin(GameAdapterPlugin):
         # 配置信号需在回调上记录解订信息，绑定方法本身不能附加属性。
         self._remove_receiver = partial(self.remove_control)
         game_control_created.connect(self.prepare_created_control, weak=False)
+        # 分身首次挂载设备时也会导入配置类。路径校验只随宿主启用插件登记一次。
+        EndfieldGame.connect(check_path_change, phase="runtime", group="info")
         Config.GameConfig.connect(check_added_game, phase="runtime", kind="add")
         Config.GameConfig.connect(self._remove_receiver, phase="runtime", kind="remove")
         for entry in self.instances():
@@ -65,7 +67,6 @@ class Plugin(GameAdapterPlugin):
             if self._controls.get(sender.uid) is not control:
                 return
             try:
-                await control.ensure_devices()
                 await control.refresh()
             except Exception:
                 logger.exception("游戏暂不可用，保留配置")
@@ -97,6 +98,7 @@ class Plugin(GameAdapterPlugin):
 
     async def on_teardown(self):
         game_control_created.disconnect(self.prepare_created_control)
+        EndfieldGame.disconnect(check_path_change, phase="runtime", group="info")
         Config.GameConfig.disconnect(check_added_game, phase="runtime", kind="add")
         if hasattr(self, "_remove_receiver"):
             Config.GameConfig.disconnect(

@@ -29,19 +29,17 @@
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from dataclasses import dataclass
-from importlib.resources import as_file, files
 from pathlib import Path
 
 import cv2
 import numpy as np
 from auto_mas_core.host import utils_common_game_window as window
+from auto_mas_core.utils import get_logger
 from PIL import Image
 
-from ._window_capture import physical_pixels
-from .installation import verify
+from .installation import Installation, verify
 
 if sys.platform == "win32":
     import win32con
@@ -67,20 +65,23 @@ def _executable(pid, entry):
     return None
 
 
-def locate(entry):
-    """仅接受同一安装下、当前桌面的唯一国服主窗口。"""
+def locate(target: Installation):
+    """标题按 MaaEnd 区分渠道。B 服和 TapTap 同名，还必须核实当前安装。"""
+    entry = target.launcher
+    if entry is None:
+        return None
     matches = []
 
     def collect(hwnd, _):
         if (
             win32gui.IsWindowVisible(hwnd)
-            and win32gui.GetWindowText(hwnd) == "鹰角启动器"
+            and win32gui.GetWindowText(hwnd) == target.title
             and re.fullmatch(r"Qt\d+QWindowIcon", win32gui.GetClassName(hwnd))
         ):
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             exe = _executable(pid, entry)
             if exe:
-                matches.append(Target(hwnd, pid, exe, entry))
+                matches.append(Target(hwnd, pid, exe, target))
         return True
 
     win32gui.EnumWindows(collect, None)
@@ -106,66 +107,72 @@ def selected_game(frame, tab):
     return True
 
 
-def _capture(hwnd, pid, width, height):
-    # Qt 对 WM_PRINT 返回黑帧，PrintWindow 又可能无限等待。
-    # 超时由 subprocess.run 结束并回收本帧读取进程，所有输入仍由原操作派发。
-    with as_file(files(__package__).joinpath("_window_capture.py")) as script:
-        try:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-B",
-                    str(script),
-                    str(hwnd),
-                    str(pid),
-                    str(width),
-                    str(height),
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=False,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=3,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError("鹰角启动器截图超时，请检查窗口是否响应") from exc
-    if result.returncode or len(result.stdout) != width * height * 4:
-        raise RuntimeError("无法读取鹰角启动器窗口，请检查窗口大小和运行权限")
-    frame = np.frombuffer(result.stdout, dtype=np.uint8).reshape(height, width, 4)
-    return cv2.resize(frame[:, :, :3], SIZE, interpolation=cv2.INTER_AREA)
-
-
 @dataclass(frozen=True)
 class Target:
     hwnd: int
     pid: int
     exe: Path
-    entry: Path
+    installation: Installation
 
     def wake(self, pause):
-        verify(self.exe)
+        verify(self.exe, self.installation.channel)
         window.activate_window(self.hwnd, label="鹰角启动器", pause=pause)
         pause(5)  # 上游在首次绑定和自更新重绑后等待 Qt 完成首帧绘制。
         # 与当前窗口所属的启动器版本绑定，自更新后重新取图标。
-        path = self.exe.parent / "res" / "icons" / "endfield.ico"
+        path = self.exe.parent / "res" / "icons" / f"{self.installation.game}.ico"
         if not path.is_file():
-            raise RuntimeError("当前鹰角启动器缺少终末地图标，无法安全选择游戏")
+            raise RuntimeError("当前鹰角启动器缺少对应图标，无法安全选择游戏")
         with Image.open(path) as image:
             return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
-    @physical_pixels()
-    def capture(self):
-        size = window.client_size(self.hwnd, label="鹰角启动器")
-        return _capture(self.hwnd, self.pid, *size)
+    def request_close(self):
+        """手动检查结束后只关最后确认的窗口，退出或驻留托盘交给启动器。"""
+        try:
+            if locate(self.installation) == self:
+                win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
+        except (OSError, RuntimeError, win32gui.error):
+            # 关闭是尽力而为的收尾，不影响已确认的游戏更新结果。
+            get_logger("鹰角启动器").warning(
+                "未能请求关闭鹰角启动器窗口", exc_info=True
+            )
 
-    @physical_pixels()
+    def _capture(self):
+        # 静态窗口重绘后，复用的 MFW FramePool 可能一直返回上一次缓存。
+        # 每次独立取帧。点击只复用刚完成复核的控制器和原始尺寸。
+        from maa.controller import Win32Controller
+        from maa.define import MaaWin32InputMethodEnum, MaaWin32ScreencapMethodEnum
+
+        controller = Win32Controller(
+            hWnd=self.hwnd,
+            screencap_method=MaaWin32ScreencapMethodEnum.FramePool,
+            mouse_method=MaaWin32InputMethodEnum.SendMessage,
+            keyboard_method=MaaWin32InputMethodEnum.SendMessage,
+        )
+        if not controller.set_screenshot_use_raw_size(enable=True):
+            raise RuntimeError("无法设置 MFW 启动器截图尺寸")
+        if not controller.post_connection().wait().succeeded:
+            raise RuntimeError("MFW 无法连接鹰角启动器窗口")
+        if not controller.post_screencap().wait().succeeded:
+            raise TimeoutError("MFW 无法获取鹰角启动器画面")
+        frame = controller.cached_image
+        if frame is None or not frame.size:
+            raise RuntimeError("鹰角启动器截图为空")
+        scaled = cv2.resize(frame, SIZE, interpolation=cv2.INTER_AREA)
+        return controller, scaled, frame.shape[:2]
+
+    def capture(self):
+        return self._capture()[1]
+
     def click(self, frame, box, stop, *, tab=None):
         """再次确认窗口和命中区域后定向发送，绝不操作桌面鼠标。"""
-        if locate(self.entry) != self or win32gui.IsIconic(self.hwnd):
+        if (
+            stop.is_set()
+            or locate(self.installation) != self
+            or win32gui.IsIconic(self.hwnd)
+        ):
             raise RuntimeError("鹰角启动器窗口已改变")
         x, y, w, h = box
-        current = self.capture()
+        controller, current, (height, width) = self._capture()
         if tab is not None:
             tx, ty, tw, th = tab
             region = (slice(ty, ty + th), slice(tx, tx + tw))
@@ -173,25 +180,21 @@ class Target:
                 not selected_game(current, tab)
                 or cv2.absdiff(current[region], frame[region]).mean() > 12
             ):
-                raise RuntimeError("选中的游戏已改变，请重新确认终末地")
+                raise RuntimeError("选中的游戏已改变，请重新确认游戏")
         # 拒绝在识别期间已改变的按钮或弹窗上执行旧操作。
         delta = cv2.absdiff(current[y : y + h, x : x + w], frame[y : y + h, x : x + w])
         if not delta.size or delta.mean() > 12:
             raise RuntimeError("启动器操作目标已改变，请重新确认")
-        width, height = window.client_size(self.hwnd, label="鹰角启动器")
-        point = round((x + w / 2) * width / SIZE[0]) | (
-            round((y + h / 2) * height / SIZE[1]) << 16
+        # 坐标取自刚复核的原始帧，避免 Windows 的 DPI 虚拟化导致偏移。
+        point = (
+            round((x + w / 2) * width / SIZE[0]),
+            round((y + h / 2) * height / SIZE[1]),
         )
-        if stop.is_set() or locate(self.entry) != self or win32gui.IsIconic(self.hwnd):
+        if (
+            stop.is_set()
+            or locate(self.installation) != self
+            or win32gui.IsIconic(self.hwnd)
+        ):
             raise RuntimeError("操作已停止或启动器已更换窗口")
-        win32gui.SendMessageTimeout(
-            self.hwnd,
-            win32con.WM_LBUTTONDOWN,
-            win32con.MK_LBUTTON,
-            point,
-            win32con.SMTO_ABORTIFHUNG,
-            2000,
-        )
-        win32gui.SendMessageTimeout(
-            self.hwnd, win32con.WM_LBUTTONUP, 0, point, win32con.SMTO_ABORTIFHUNG, 2000
-        )
+        if not controller.post_click(*point).wait().succeeded:
+            raise RuntimeError("MFW 启动器点击失败")

@@ -24,15 +24,23 @@
 # https://github.com/MaaEnd/MaaEnd/blob/ff1501dfaa2091b6b43c6a7e5e98c52a7bad836d/assets/resource/pipeline/GameLauncher.json
 # 2026-12-19  OpenAI Codex  将上游唤醒、选择游戏、更新和启动流程移植为 Python，限定安装和会话，支持取消及只更新。
 
-"""国服启动器流程。绑定安装独立运行，不调用 MaaEnd 或控制游戏内登录。"""
+# MaaEnd/MaaEnd · MaaEnd contributors · v3.8.0-beta.2（GNU AGPL v3）
+# https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/LICENSE
+# https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/agent/go-service/pretask/launchgamepc/launchurl_windows.go
+# https://github.com/MaaEnd/MaaEnd/blob/34b1d25928012d329b1233b3413a0e64b1282807/assets/resource/pipeline/GameLauncher.json
+# 2026-12-28  OpenAI Codex  移植平台链接分流、多语言识别及按渠道重绑窗口。Epic 委托桌面外壳打开。
+
+"""鹰角启动器流程。绑定安装独立运行，不调用 MaaEnd 或控制游戏内登录。"""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import subprocess
 import time
 from functools import partial
+from pathlib import Path
 from threading import Event
 
 import cv2
@@ -41,12 +49,26 @@ from auto_mas_core.host import tools_ocr as _tool_ocr
 from auto_mas_core.utils import get_logger
 from PIL import Image
 
+from .installation import Installation
 from .launcher_window import locate, selected_game
 
 logger = get_logger("鹰角启动器")
 
 _ACTION = (960, 520, 1280, 720)
-_INSTALL_PHASES = ("正在下载", "下载中", "暂停下载", "解压中", "安装中", "校验中")
+_INSTALL_PHASES = {
+    "downloading": (
+        "正在下载",
+        "正在下載",
+        "下载中",
+        "下載中",
+        "暂停下载",
+        "暫停下載",
+        "downloading",
+    ),
+    "unpacking": ("解压中", "解壓中", "unpacking"),
+    "installing": ("安装中", "安裝中", "installing"),
+    "verifying": ("校验中", "校驗中", "verifying"),
+}
 _PROGRESS = re.compile(r"\d+(?:\.\d+)?\s*(?:%|[KMGT]B)(?!\s*/\s*s)", re.IGNORECASE)
 
 
@@ -84,9 +106,19 @@ def _yellow(frame):
     return None
 
 
+def _label(text):
+    # 宿主 OCR 会移除空白。英文文案与识别结果应用同一规则。
+    return "".join(text.split()).casefold()
+
+
+def _contains(items, *terms):
+    return any(_label(term) in _label(text) for text, _ in items for term in terms)
+
+
 def _text(items, *labels, within=None):
+    normalized = {_label(label) for label in labels}
     for text, box in items:
-        if text not in labels:
+        if _label(text) not in normalized:
             continue
         if within is None:
             return box
@@ -98,16 +130,48 @@ def _text(items, *labels, within=None):
 
 
 def _started(items):
-    return _text(items, "游戏中", "游戏运行中", "运行中") is not None
+    return (
+        _text(items, "游戏中", "游戏运行中", "运行中", "遊戲中", "running") is not None
+    )
 
 
 def _progress(items):
     text = " ".join(label for label, _ in items)
-    phase = next((s for s in _INSTALL_PHASES if s in text), None)
-    return phase, tuple(_PROGRESS.findall(text))
+    folded = text.casefold()
+    phase = next(
+        (
+            name
+            for name, labels in _INSTALL_PHASES.items()
+            if any(label in folded for label in labels)
+        ),
+        None,
+    )
+    # OCR 可能把下载文字的一部分并入百分比。无效数值不参与进度判断或展示。
+    return phase, tuple(
+        value
+        for value in _PROGRESS.findall(text)
+        if not value.endswith("%") or float(value[:-1]) <= 100
+    )
 
 
-def _drive(path, update_only, start, client, stop):
+def _open_platform(install: Installation):
+    url = install.profile.launch_url
+    if install.channel == "Epic":
+        # Epic 的 WebView2 需要桌面用户权限。交给 Explorer，避免继承 MAS 的提权。
+        subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "explorer.exe"), url])
+        return
+    os.startfile(url)
+
+
+def _drive(
+    install: Installation,
+    update_only,
+    start,
+    client,
+    stop,
+    *,
+    report=None,
+):
     target = None
     frame = None
     icon = None
@@ -118,10 +182,31 @@ def _drive(path, update_only, start, client, stop):
     selected = progress = None
     last_progress = started
     phase = "打开启动器"
+    game = "明日方舟" if install.game == "arknights" else "终末地"
     try:
-        if not locate(path):
+        _pause(0, stop)
+        path = install.launcher
+        if path is None:
+            # Steam 直接拉起客户端，仍经 start 应用显示设置并由控制器等待目标窗口。
+            if update_only:
+                raise RuntimeError("Steam 版请通过 Steam 更新游戏")
+            if not client():
+                start(partial(_open_platform, install))
+            return
+        if not locate(install):
             _pause(0, stop)
-            subprocess.Popen([str(path)], cwd=path.parent)
+            if install.profile.launch_url:
+                # 平台协议存在自动进游戏的风险。只更新时必须有已确认的专用窗口。
+                if update_only:
+                    raise RuntimeError(
+                        f"{install.channel} 专用启动器已关闭，无法安全更新"
+                    )
+                # 平台可能自动进入游戏。发出协议前也要应用显示设置，取消时等待迟到进程。
+                if client():
+                    return
+                start(partial(_open_platform, install))
+            else:
+                subprocess.Popen([str(path)], cwd=path.parent)
         while time.monotonic() < deadline:
             _pause(0, stop)
             if client():
@@ -130,9 +215,13 @@ def _drive(path, update_only, start, client, stop):
                 return
             if updating and time.monotonic() - last_progress > 300:
                 raise RuntimeError("游戏更新长时间未取得进展，请检查启动器")
-            window = locate(path)
+            window = locate(install)
             if not window:
                 target = frame = None
+                _pause(1, stop)
+                continue
+            if window == patch_target:
+                # 旧窗口已开始退出，MFW 可能无法再截图。只等待新窗口。
                 _pause(1, stop)
                 continue
             if window != target:
@@ -142,8 +231,16 @@ def _drive(path, update_only, start, client, stop):
                 target = window
                 frame = selected = None
                 icon = target.wake(lambda t: _pause(t, stop))
+                if report:
+                    version = target.exe.parent.name
+                    report(
+                        phase="launcher",
+                        version=version
+                        if re.fullmatch(r"\d+(?:\.\d+)+", version)
+                        else None,
+                    )
                 if not updating:
-                    phase = "确认终末地"
+                    phase = f"确认{game}"
                     deadline = min(deadline, time.monotonic() + 120)
             try:
                 frame = target.capture()
@@ -159,11 +256,26 @@ def _drive(path, update_only, start, client, stop):
             if launched:
                 # 只确认精确的显卡提示。不重复启动，不接受通用的“确定”。
                 notices = _tool_ocr.ocr_image(frame, (320, 180, 960, 525))
-                ignore = _text(notices, "忽略并继续", within=(360, 405, 320, 95))
-                if ignore and any("驱动" in t and "显卡" in t for t, _ in notices):
+                ignore = _text(
+                    notices, "忽略并继续", "忽略並繼續", within=(360, 405, 320, 95)
+                )
+                if ignore and any(
+                    ("驱动" in t and "显卡" in t) or ("驅動" in t and "顯卡" in t)
+                    for t, _ in notices
+                ):
                     target.click(frame, ignore, stop)
                     return
-                if _text(notices, "系统提示", "用户协议"):
+                if _text(
+                    notices,
+                    "系统提示",
+                    "系統提示",
+                    "系统通知",
+                    "system notification",
+                    "用户协议",
+                    "使用者協議",
+                    "用戶協議",
+                    "user agreement",
+                ):
                     raise RuntimeError("启动器提示需要人工处理")
                 if _started(_tool_ocr.ocr_image(frame, _ACTION)):
                     return
@@ -171,21 +283,43 @@ def _drive(path, update_only, start, client, stop):
                 continue
 
             notices = _tool_ocr.ocr_image(frame, (320, 170, 960, 530))
-            if any("用户协议" in t or "隐私政策" in t for t, _ in notices):
+            if _contains(
+                notices,
+                "用户协议",
+                "隐私政策",
+                "使用者協議",
+                "用戶協議",
+                "隱私政策",
+                "user agreement",
+                "privacy policy",
+            ):
                 raise RuntimeError("启动器协议需要人工确认")
-            if target == patch_target:
-                # 自更新已提交，旧窗口退出前不再操作它。
-                _pause(1, stop)
-                continue
-            if _text(notices, "系统提示", "启动器版本更新", "启动器更新"):
-                update = _text(notices, "更新", within=(620, 405, 240, 80))
-                confirm = _text(notices, "确认", within=(640, 420, 220, 60))
+            if _text(
+                notices,
+                "系统提示",
+                "系統提示",
+                "system notification",
+                "启动器版本更新",
+                "启动器更新",
+                "啟動器版本更新",
+                "啟動器更新",
+                "launcher update",
+            ):
+                update = _text(notices, "更新", "update", within=(620, 405, 240, 80))
+                confirm = _text(
+                    notices, "确认", "確認", "confirm", within=(640, 420, 220, 60)
+                )
                 if (
                     update
                     and patch_target is None
                     and not updating
-                    and any("启动器" in t for t, _ in notices)
+                    and any(
+                        "启动器" in t or "啟動器" in t or "launcher" in t.casefold()
+                        for t, _ in notices
+                    )
                 ):
+                    if report:
+                        report(phase="patching")
                     target.click(frame, update, stop)
                     phase = "启动器自更新"
                     deadline = time.monotonic() + 600
@@ -193,7 +327,17 @@ def _drive(path, update_only, start, client, stop):
                 elif (
                     awaiting_confirmation
                     and confirm
-                    and any("所需空间" in t or "剩余空间" in t for t, _ in notices)
+                    and not _contains(notices, "不足", "insufficient", "not enough")
+                    and _contains(
+                        notices,
+                        "所需空间",
+                        "剩余空间",
+                        "所需空間",
+                        "剩餘空間",
+                        "required space",
+                        "available space",
+                        "space required",
+                    )
                 ):
                     target.click(frame, confirm, stop)
                     awaiting_confirmation = False
@@ -205,7 +349,7 @@ def _drive(path, update_only, start, client, stop):
             tab = _icon(frame, icon)
             if not tab:
                 if selected and not updating:
-                    raise RuntimeError("无法确认选中的终末地，请重新检查启动器")
+                    raise RuntimeError(f"无法确认选中的{game}，请重新检查启动器")
                 _pause(1, stop)
                 continue
             # 点击动画会放大图标，位置按中心判断。已选中时只复核，不再点击。
@@ -219,22 +363,27 @@ def _drive(path, update_only, start, client, stop):
                 _pause(0.6, stop)
                 continue
             if any(abs(x - y) > 5 for x, y in zip(center, selected, strict=True)):
-                raise RuntimeError("启动器游戏列表已改变，请重新确认终末地")
+                raise RuntimeError(f"启动器游戏列表已改变，请重新确认{game}")
             if not selected_game(frame, tab):
                 # 切页动画期间只复读，不重发点击。确认后若失去选中框立即停止。
                 if selection_frames > 1:
                     selection_frames -= 1
                     _pause(0.6, stop)
                     continue
-                raise RuntimeError("未能确认已选中终末地，请检查启动器")
+                raise RuntimeError(f"未能确认已选中{game}，请检查启动器")
             selection_frames = 0
             yellow = _yellow(frame)
             actions = _tool_ocr.ocr_image(frame, _ACTION)
             now = time.monotonic()
-            if yellow and (button := _text(actions, "开始游戏", within=yellow)):
+            if yellow and (
+                button := _text(actions, "开始游戏", "開始遊戲", "play", within=yellow)
+            ):
                 if update_only:
+                    if client():
+                        raise RuntimeError("更新期间游戏已启动")
                     logger.info("游戏更新完成" if updating else "游戏已是最新版本")
-                    return
+                    # 仅交回本次确认就绪的窗口。控制器完成最终复核后决定是否关闭。
+                    return ("updated" if updating else "ready"), target
                 _pause(0, stop)
                 if client():
                     return
@@ -247,10 +396,21 @@ def _drive(path, update_only, start, client, stop):
             elif (
                 yellow
                 and not updating
-                and (button := _text(actions, "更新游戏", within=yellow))
+                and (
+                    button := _text(
+                        actions,
+                        "更新游戏",
+                        "更新遊戲",
+                        "update game",
+                        "update",
+                        within=yellow,
+                    )
+                )
             ):
                 phase = "更新游戏"
                 target.click(frame, button, stop, tab=tab)
+                if report:
+                    report(phase="updating")
                 updating = awaiting_confirmation = True
                 last_progress = now
                 deadline = now + 7200
@@ -264,9 +424,15 @@ def _drive(path, update_only, start, client, stop):
                     if progress != current:
                         last_progress = now
                         progress = current
-                        phase = current[0]
+                        phase = "更新游戏"
+                        if report:
+                            percent = next(
+                                (value for value in current[1] if value.endswith("%")),
+                                None,
+                            )
+                            report(phase=current[0], percent=percent)
             _pause(1, stop)
-        raise TimeoutError(f"{phase}超时，请检查国服启动器")
+        raise TimeoutError(f"{phase}超时，请检查 {install.channel} 启动器")
     except _LaunchCancelled:
         raise
     except Exception:
@@ -284,13 +450,28 @@ def _drive(path, update_only, start, client, stop):
         raise
 
 
-async def drive(path, update_only, start, client):
+async def drive(
+    install: Installation,
+    update_only,
+    start,
+    client,
+    *,
+    report=None,
+):
     stop = Event()
+    options = {}
+    if report:
+        loop = asyncio.get_running_loop()
+
+        def emit(**values):
+            loop.call_soon_threadsafe(report, values)
+
+        options["report"] = emit
     job = asyncio.create_task(
-        asyncio.to_thread(_drive, path, update_only, start, client, stop)
+        asyncio.to_thread(_drive, install, update_only, start, client, stop, **options)
     )
     try:
-        await asyncio.shield(job)
+        return await asyncio.shield(job)
     except asyncio.CancelledError:
         stop.set()
         # 驱动线程响应停止后再交回控制权，重复取消也不让线程继续点击。
