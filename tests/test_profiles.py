@@ -605,11 +605,12 @@ def test_offline_volume_or_missing_metadata_never_adopts_residual(
 ):
     entry, log = registered
     original = tmp_path / "新盘/Endfield.exe"
-    stale = touch(entry.parent / "games/stale/Endfield.exe")
+    touch(entry.parent / "games/stale/Endfield.exe")
     with pytest.raises(ValueError, match="未确认"):
         install.current_client(original, entry, "CN")
+    moved = touch(tmp_path / "迁移目标/Endfield.exe")
     log.write_text(
-        project("endfield", END) + location(END, stale.parent), encoding="utf8"
+        project("endfield", END) + location(END, moved.parent), encoding="utf8"
     )
     # 外置目录消失且旧档从未绑定启动器，不能交给本机现存的另一套官服。
     with pytest.raises(ValueError, match="原游戏的启动器"):
@@ -618,6 +619,10 @@ def test_offline_volume_or_missing_metadata_never_adopts_residual(
     monkeypatch.setattr(
         Path, "is_dir", lambda p: False if p == Path(original.anchor) else is_dir(p)
     )
+    # 旧盘不可访问时，仍允许切换到同一启动器已确认的可用位置。
+    assert install.current_client(original, entry, "CN").client == moved
+    # 一旦失去安装依据，绝不能仅凭默认目录内存在副本切换设备。
+    log.unlink()
     with pytest.raises(ValueError, match="磁盘不可用"):
         install.current_client(original, entry, "CN")
 
@@ -795,6 +800,12 @@ async def test_platform_manifests_only_accept_endfield(tmp_path, monkeypatch):
         await ctrl.refresh()
     assert game.info.path == old
     monkeypatch.setattr(control, "identify", lambda p: None)
+    client.write_bytes(b"broken")
+    install.verify.side_effect = install.InvalidSignature("新目录的文件不可用")
+    await ctrl.refresh()
+    assert uid not in game.devices and old.is_file() and client.is_file()
+    install.verify.side_effect = None
+    client.write_bytes(b"reinstalled")
     await ctrl.refresh()
     assert (
         old.is_file() and game.info.path == client and game.devices["client"].uid == uid

@@ -254,6 +254,9 @@ def _refresh_signature(path: Path, channel: Channel, stamp: tuple[int, ...]) -> 
 
 
 def usable_client(path: Path, channel: Channel) -> bool:
+    # Steam 只会按应用 ID 启动当前库中的客户端，旧盘残留副本无法作为启动目标。
+    if channel == "Steam" and path != _steam_client():
+        return False
     try:
         info = path.stat()
     except (FileNotFoundError, NotADirectoryError):
@@ -380,6 +383,8 @@ class Catalog:
         current = self.paths.get((launcher, game))
         # 搜索可展示旧版默认目录候选，但不能据此覆盖现有实例。
         if not current or current == path or not usable_client(current, channel):
+            if not path.anchor or not Path(path.anchor).is_dir():
+                raise ClientUnavailable(launcher, "原游戏磁盘不可用，请检查安装")
             raise ClientUnavailable(
                 launcher, "启动器未确认可用的游戏客户端，请检查安装"
             )
@@ -512,14 +517,7 @@ def check_launcher(launcher: Path, channel: Channel) -> LauncherInstallation:
 
 
 def current_client(path: Path, launcher: Path | None, channel: Channel) -> Installation:
-    if channel == "Steam" and not launcher:
-        # Steam 按应用 ID 启动，库已移动时旧副本即使仍在也不是平台的启动目标。
-        current = _steam_client()
-        if current and current != path:
-            return installation(current, None, channel)
     if not usable_client(path, channel):
-        if not path.anchor or not Path(path.anchor).is_dir():
-            raise ClientUnavailable(launcher, "原游戏磁盘不可用，请检查安装")
         target = Catalog().missing_client(path, launcher, channel)
         target.verify_files()
         return target
