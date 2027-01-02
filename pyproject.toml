@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "auto-mas-hypergryph-launcher"
-version = "1.0.5"
+version = "1.0.6"
 description = "Hypergryph game adapter for AUTO-MAS"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "AUTO-MAS Team" }]
 keywords = ["auto-mas-plugin", "auto-mas-id:hypergryph_launcher"]
 dependencies = [
-  "auto-mas-core>=5.10.0b4,<5.11",
+  "auto-mas-core>=5.10.0b6.dev3,<5.11",
   "maafw>=5.12,<6.0",
   "numpy",
   "opencv-python",
